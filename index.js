@@ -25,6 +25,9 @@ if (!fs.existsSync(PASTA_DADOS)) {
 // --- BANCO DE DADOS SQLITE NATIVO ---
 const db = new DatabaseSync(path.join(PASTA_DADOS, 'bolao.db'));
 db.exec(`
+  PRAGMA journal_mode = TRUNCATE;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
   CREATE TABLE IF NOT EXISTS cotas (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     nome TEXT NOT NULL,
@@ -49,12 +52,12 @@ let resumoLoteAtual = {
   erros: 0,
 };
 
-// Modelos liberados na sua conta, priorizando os menos congestionados
+// Modelos liberados na sua conta, priorizando os mais rápidos e menos congestionados
 const MODELOS_ATIVOS = [
-  'gemini-helium',
-  'gemini-4-helium',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
+  'gemini-helium',
+  'gemini-4-helium',
   'gemini-2.5-pro',
   'gemini-3.5-flash',
 ];
@@ -354,7 +357,7 @@ async function iniciarBot() {
         `${cabecalhoResumo}\n\n${gerarTextoListaOficial()}`,
         processados === 1 ? msgReferencia : null
       );
-    }, 2500);
+    }, 800);
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -391,6 +394,17 @@ async function iniciarBot() {
           conteudoReal.conversation ||
           conteudoReal.extendedTextMessage?.text ||
           '';
+
+        // ATALHO INSTANTÂNEO PARA VER A LISTA (SEM CHAMAR A IA)
+        const textoLimpo = textoMsg.trim().toLowerCase();
+        if (
+          /^(manda\s+a\s+|envia\s+a\s+|mostra\s+a\s+|mostre\s+a\s+|ver\s+a\s+|atualiza\s+a\s+)?lista[\s?!.]*$/.test(
+            textoLimpo
+          )
+        ) {
+          await enviarResposta(chatId, gerarTextoListaOficial());
+          continue;
+        }
 
         if (textoMsg.trim() && pareceComandoDeBolao(textoMsg)) {
           filaProcessamento = filaProcessamento.then(async () => {
