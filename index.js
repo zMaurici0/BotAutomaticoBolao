@@ -62,6 +62,37 @@ const MODELOS_ATIVOS = [
   'gemini-3.5-flash',
 ];
 
+// --- LIMPEZA DE ARQUIVOS DE CHAVES ANTIGAS DO BAILEYS (EVITA LOTAR OS 500 MB) ---
+function limparChavesAntigasBaileys(pastaAuth) {
+  try {
+    if (!fs.existsSync(pastaAuth)) return;
+    const todosArquivos = fs.readdirSync(pastaAuth);
+
+    // Apaga pre-keys excedentes (mantém apenas as 80 mais recentes)
+    const preKeys = todosArquivos
+      .filter((f) => f.startsWith('pre-key-') && f.endsWith('.json'))
+      .map((f) => ({
+        nome: f,
+        tempo: fs.statSync(path.join(pastaAuth, f)).mtimeMs,
+      }))
+      .sort((a, b) => b.tempo - a.tempo);
+
+    for (const arq of preKeys.slice(80)) {
+      fs.unlinkSync(path.join(pastaAuth, arq.nome));
+    }
+
+    // Apaga sender-keys de outros grupos que não são o grupo do bolão
+    const idGrupoLimpo = ID_GRUPO_BOLAO.replace('@g.us', '');
+    for (const arq of todosArquivos) {
+      if (arq.startsWith('sender-key-') && idGrupoLimpo && !arq.includes(idGrupoLimpo)) {
+        fs.unlinkSync(path.join(pastaAuth, arq));
+      }
+    }
+  } catch (err) {
+    console.error('Erro na limpeza de arquivos do Baileys:', err);
+  }
+}
+
 // --- SCHEMAS DA IA ---
 const schemaComprovante = {
   type: Type.OBJECT,
@@ -267,13 +298,17 @@ function pareceComandoDeBolao(texto) {
 
 // --- BOT WHATSAPP ---
 async function iniciarBot() {
-  const { state, saveCreds } = await useMultiFileAuthState(
-    path.join(PASTA_DADOS, 'auth_info_baileys')
-  );
+  const pastaAuth = path.join(PASTA_DADOS, 'auth_info_baileys');
+  limparChavesAntigasBaileys(pastaAuth);
+
+  const { state, saveCreds } = await useMultiFileAuthState(pastaAuth);
 
   const sock = makeWASocket({
     auth: state,
     logger: pino({ level: 'silent' }),
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    shouldSyncHistoryMessage: () => false,
   });
 
   sock.ev.on('creds.update', saveCreds);
@@ -303,6 +338,7 @@ async function iniciarBot() {
       if (reconectar) iniciarBot();
     } else if (connection === 'open') {
       console.log(`Bot do Bolão conectado e pronto! (Dados em: ${PASTA_DADOS})`);
+      limparChavesAntigasBaileys(pastaAuth);
     }
   });
 
@@ -569,5 +605,9 @@ async function iniciarBot() {
     }
   });
 }
+
+setInterval(() => {
+  limparChavesAntigasBaileys(path.join(PASTA_DADOS, 'auth_info_baileys'));
+}, 6 * 60 * 60 * 1000);
 
 iniciarBot();
