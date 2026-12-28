@@ -54,12 +54,11 @@ let resumoLoteAtual = {
 
 // Modelos liberados na sua conta, priorizando os mais rápidos e menos congestionados
 const MODELOS_ATIVOS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
-  'gemini-helium',
-  'gemini-4-helium',
-  'gemini-2.5-pro',
-  'gemini-3.5-flash',
 ];
 
 // --- LIMPEZA DE ARQUIVOS DE CHAVES ANTIGAS DO BAILEYS (EVITA LOTAR OS 500 MB) ---
@@ -200,35 +199,33 @@ MAURO NUNES MOTA
 // --- CHAMADAS GEMINI COM FALLBACK IMEDIATO ---
 async function chamarGeminiComRetry(contents, schema) {
   let ultimoErro;
-  const temposEspera = [2000, 5000];
+  const temposEspera = [1500, 3000];
 
   for (let tentativa = 0; tentativa < temposEspera.length; tentativa++) {
     for (const modelo of MODELOS_ATIVOS) {
       try {
+        console.log(`Tentando modelo: ${modelo}...`);
         const response = await ai.models.generateContent({
           model: modelo,
           contents,
           config: {
             responseMimeType: 'application/json',
             responseSchema: schema,
+            httpOptions: {
+              timeout: 15000, // Cancela se travar por mais de 15 segundos
+            },
           },
         });
         return JSON.parse(response.text);
       } catch (erro) {
         ultimoErro = erro;
-        if (erro.status === 404) {
-          continue;
-        }
-        if (erro.status === 503 || erro.status === 429) {
-          console.log(`⚠️ ${modelo} ocupado (${erro.status}). Pulando para o próximo...`);
-          continue;
-        }
-        throw erro;
+        console.log(`⚠️ ${modelo} falhou ou demorou (${erro.status || erro.name || erro.message}). Pulando...`);
+        continue;
       }
     }
 
     console.log(
-      `Todos os modelos ocupados na rodada ${tentativa + 1}. Aguardando ${temposEspera[tentativa] / 1000}s...`
+      `Todos os modelos falharam na rodada ${tentativa + 1}. Aguardando ${temposEspera[tentativa] / 1000}s...`
     );
     await new Promise((r) => setTimeout(r, temposEspera[tentativa]));
   }
