@@ -54,11 +54,12 @@ let resumoLoteAtual = {
 
 // Modelos liberados na sua conta, priorizando os mais rápidos e menos congestionados
 const MODELOS_ATIVOS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
+  'gemini-helium',
+  'gemini-4-helium',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
+  'gemini-2.5-pro',
+  'gemini-3.5-flash',
 ];
 
 // --- LIMPEZA DE ARQUIVOS DE CHAVES ANTIGAS DO BAILEYS (EVITA LOTAR OS 500 MB) ---
