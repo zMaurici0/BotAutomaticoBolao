@@ -52,13 +52,10 @@ let resumoLoteAtual = {
   erros: 0,
 };
 
-// Modelos liberados na sua conta, priorizando os mais rápidos e menos congestionados
+// Apenas os modelos Flash que responderam com sucesso na sua conta
 const MODELOS_ATIVOS = [
-  'gemini-helium',
-  'gemini-4-helium',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
-  'gemini-2.5-pro',
   'gemini-3.5-flash',
 ];
 
@@ -197,12 +194,13 @@ MAURO NUNES MOTA
   return cabecalho + linhas.join('\n');
 }
 
-// --- CHAMADAS GEMINI COM FALLBACK IMEDIATO ---
+// --- CHAMADAS GEMINI COM FALLBACK RÁPIDO E CONTROLE DE 429 ---
 async function chamarGeminiComRetry(contents, schema) {
   let ultimoErro;
-  const temposEspera = [1500, 3000];
 
-  for (let tentativa = 0; tentativa < temposEspera.length; tentativa++) {
+  for (let tentativa = 0; tentativa < 3; tentativa++) {
+    let tomou429 = false;
+
     for (const modelo of MODELOS_ATIVOS) {
       try {
         console.log(`Tentando modelo: ${modelo}...`);
@@ -213,22 +211,25 @@ async function chamarGeminiComRetry(contents, schema) {
             responseMimeType: 'application/json',
             responseSchema: schema,
             httpOptions: {
-              timeout: 15000, // Cancela se travar por mais de 15 segundos
+              timeout: 8000, // Cancela se passar de 8s para não travar a fila
             },
           },
         });
         return JSON.parse(response.text);
       } catch (erro) {
         ultimoErro = erro;
-        console.log(`⚠️ ${modelo} falhou ou demorou (${erro.status || erro.name || erro.message}). Pulando...`);
-        continue;
+        if (erro.status === 429) {
+          tomou429 = true;
+          console.log(`⚠️ ${modelo} no limite de cota (429).`);
+        } else {
+          console.log(`⚠️ ${modelo} falhou (${erro.status || erro.name}). Pulando...`);
+        }
       }
     }
 
-    console.log(
-      `Todos os modelos falharam na rodada ${tentativa + 1}. Aguardando ${temposEspera[tentativa] / 1000}s...`
-    );
-    await new Promise((r) => setTimeout(r, temposEspera[tentativa]));
+    const esperaMs = tomou429 ? 12000 : 2000;
+    console.log(`Aguardando ${esperaMs / 1000}s antes da próxima rodada...`);
+    await new Promise((r) => setTimeout(r, esperaMs));
   }
 
   throw ultimoErro;
@@ -593,6 +594,9 @@ async function iniciarBot() {
               comprovantesPendentes--;
               if (comprovantesPendentes === 0) {
                 agendarRespostaConsolidada(chatId, msg);
+              } else {
+                // Evita estourar o limite por minuto ao processar lotes grandes
+                await new Promise((r) => setTimeout(r, 1200));
               }
             }
           });
