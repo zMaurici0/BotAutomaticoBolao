@@ -9,7 +9,6 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
 import pino from 'pino';
-import qrcode from 'qrcode-terminal';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -276,12 +275,27 @@ async function iniciarBot() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
-    if (qr) {
-      console.log('Escaneie o QR Code abaixo no WhatsApp:');
-      qrcode.generate(qr, { small: true });
+  let codigoGerado = false;
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !codigoGerado && !sock.authState.creds.registered) {
+      codigoGerado = true;
+      setTimeout(async () => {
+        try {
+          const numero = '5567991905224';
+          const codigo = await sock.requestPairingCode(numero);
+          console.log(`\n========================================`);
+          console.log(`🔑 CÓDIGO DE PAREAMENTO: ${codigo}`);
+          console.log(`========================================\n`);
+        } catch (err) {
+          console.error('Erro ao gerar código de pareamento:', err);
+          codigoGerado = false;
+        }
+      }, 3000);
     }
+
     if (connection === 'close') {
+      codigoGerado = false;
       const reconectar = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
       if (reconectar) iniciarBot();
     } else if (connection === 'open') {
