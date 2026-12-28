@@ -1,0 +1,545 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import makeWASocket, {
+  useMultiFileAuthState,
+  downloadMediaMessage,
+  DisconnectReason,
+} from '@whiskeysockets/baileys';
+import { GoogleGenAI, Type } from '@google/genai';
+import pino from 'pino';
+import qrcode from 'qrcode-terminal';
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+// ID do grupo fechado entre você e seu pai
+const ID_GRUPO_BOLAO = process.env.ID_GRUPO_BOLAO || '';
+const VALOR_COTA = 25.0;
+
+// Usa '/app/dados' no Volume do Railway ou a pasta local '.' no Windows
+const PASTA_DADOS = process.env.PASTA_DADOS || '.';
+if (!fs.existsSync(PASTA_DADOS)) {
+  fs.mkdirSync(PASTA_DADOS, { recursive: true });
+}
+
+// --- BANCO DE DADOS SQLITE NATIVO ---
+const db = new DatabaseSync(path.join(PASTA_DADOS, 'bolao.db'));
+db.exec(`
+  CREATE TABLE IF NOT EXISTS cotas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome TEXT NOT NULL,
+    valor_pago REAL NOT NULL,
+    metodo TEXT NOT NULL,
+    id_transacao TEXT,
+    criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
+const mensagensBot = new Set();
+let filaProcessamento = Promise.resolve();
+
+// --- CONTROLE DE LOTE (EVITA SPAM QUANDO VÁRIOS COMPROVANTES CHEGAM JUNTOS) ---
+let comprovantesPendentes = 0;
+let timerEnvioLote = null;
+let resumoLoteAtual = {
+  processados: 0,
+  valorTotal: 0,
+  duplicados: 0,
+  ignorados: 0,
+  erros: 0,
+};
+
+// Modelos liberados na sua conta, priorizando os menos congestionados
+const MODELOS_ATIVOS = [
+  'gemini-helium',
+  'gemini-4-helium',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-2.5-pro',
+  'gemini-3.5-flash',
+];
+
+// --- SCHEMAS DA IA ---
+const schemaComprovante = {
+  type: Type.OBJECT,
+  properties: {
+    eh_comprovante_valido: {
+      type: Type.BOOLEAN,
+      description: 'True se for um comprovante de transferência/Pix/pagamento válido.',
+    },
+    pagador_comprovante: {
+      type: Type.STRING,
+      description: 'Nome completo de quem fez o pagamento (origem/pagador), sem números de CNPJ/MEI.',
+    },
+    valor_total: {
+      type: Type.NUMBER,
+      description: 'Valor total pago em reais (ex: 50.00).',
+    },
+    id_transacao: {
+      type: Type.STRING,
+      description: 'ID da transação / EndToEndId do Pix, se visível.',
+    },
+    beneficiarios: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'Lista com um nome por cota comprada. Se a legenda indicar terceiros, use os nomes indicados. Se disser "pra mim e pro João" ou "1 pra ele e 1 pro João", use o pagador + João.',
+    },
+  },
+  required: ['eh_comprovante_valido', 'pagador_comprovante', 'valor_total', 'beneficiarios'],
+};
+
+const schemaComandoNatural = {
+  type: Type.OBJECT,
+  properties: {
+    acao: {
+      type: Type.STRING,
+      enum: ['adicionar_dinheiro', 'editar', 'remover', 'mostrar_lista', 'limpar', 'ignorar'],
+      description:
+        'A ação solicitada. Use "ignorar" apenas se for conversa aleatória sem relação com gerenciar ou consultar o bolão.',
+    },
+    quantidade: {
+      type: Type.INTEGER,
+      description: 'Quantidade de cotas (usado em adicionar_dinheiro). Padrão 1.',
+    },
+    numero_cota: {
+      type: Type.INTEGER,
+      description: 'Número da posição da cota na lista (usado em editar ou remover).',
+    },
+    nome: {
+      type: Type.STRING,
+      description: 'Nome da pessoa (usado em adicionar_dinheiro ou o novo nome em editar).',
+    },
+  },
+  required: ['acao'],
+};
+
+// --- FUNÇÕES DE BANCO ---
+function transacaoJaExiste(idTransacao) {
+  if (!idTransacao || idTransacao.trim() === '') return false;
+  const row = db
+    .prepare('SELECT id FROM cotas WHERE id_transacao = ? LIMIT 1')
+    .get(idTransacao.trim());
+  return Boolean(row);
+}
+
+function adicionarCotasNoBanco(nomes, valorTotal, metodo, idTransacao = null) {
+  const insert = db.prepare(
+    'INSERT INTO cotas (nome, valor_pago, metodo, id_transacao) VALUES (?, ?, ?, ?)'
+  );
+  const valorPorCota = valorTotal / nomes.length;
+
+  for (const nome of nomes) {
+    insert.run(nome.trim(), valorPorCota, metodo, idTransacao ? idTransacao.trim() : null);
+  }
+}
+
+function obterTodasCotas() {
+  return db.prepare('SELECT id, nome, metodo FROM cotas ORDER BY id ASC').all();
+}
+
+function gerarTextoListaOficial() {
+  const cotas = obterTodasCotas();
+
+  const cabecalho = `🛑🛑🛑🛑🛑
+VALOR DA APOSTA 
+1 COTA R$ 25,00
+2 COTA R$ 50,00
+3 COTA R$ 75,00
+PIX 6799614-5924
+MAURO NUNES MOTA
+
+`;
+
+  if (cotas.length === 0) {
+    return cabecalho + '_Nenhuma cota registrada ainda._';
+  }
+
+  const linhas = cotas.map((cota, index) => {
+    const numFormatado = String(index + 1).padStart(2, '0');
+    return `${numFormatado}  ${cota.nome}`;
+  });
+
+  return cabecalho + linhas.join('\n');
+}
+
+// --- CHAMADAS GEMINI COM FALLBACK IMEDIATO ---
+async function chamarGeminiComRetry(contents, schema) {
+  let ultimoErro;
+  const temposEspera = [2000, 5000];
+
+  for (let tentativa = 0; tentativa < temposEspera.length; tentativa++) {
+    for (const modelo of MODELOS_ATIVOS) {
+      try {
+        const response = await ai.models.generateContent({
+          model: modelo,
+          contents,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          },
+        });
+        return JSON.parse(response.text);
+      } catch (erro) {
+        ultimoErro = erro;
+        if (erro.status === 404) {
+          continue;
+        }
+        if (erro.status === 503 || erro.status === 429) {
+          console.log(`⚠️ ${modelo} ocupado (${erro.status}). Pulando para o próximo...`);
+          continue;
+        }
+        throw erro;
+      }
+    }
+
+    console.log(
+      `Todos os modelos ocupados na rodada ${tentativa + 1}. Aguardando ${temposEspera[tentativa] / 1000}s...`
+    );
+    await new Promise((r) => setTimeout(r, temposEspera[tentativa]));
+  }
+
+  throw ultimoErro;
+}
+
+async function analisarComprovanteComIA(bufferArquivo, mimeType, textoLegenda) {
+  const prompt = `
+Você é o assistente do bolão da Mega-Sena. Cada cota custa R$ ${VALOR_COTA.toFixed(2)}.
+Analise este comprovante e a mensagem enviada junto com ele: "${textoLegenda || 'Sem mensagem adicional'}".
+
+Regras:
+1. Calcule quantas cotas foram pagas: Math.floor(valor_total / ${VALOR_COTA}).
+2. Distribua os nomes na lista 'beneficiarios' repetindo o nome conforme a quantidade de cotas de cada pessoa.
+3. Se a mensagem citar outras pessoas (ex: "1 pra mim e 2 pro Carlos" ou "1 pra ele e 1 pro Carlos"), atribua "mim"/"ele" ao pagador do comprovante e as demais ao "Carlos".
+4. Se não houver nomes na mensagem nem na descrição do Pix, coloque o nome do pagador do comprovante para todas as cotas.
+5. Remova números de CNPJ/MEI caso apareçam antes do nome do pagador (ex: "68.340.720 JOAO SILVA" -> "Joao Silva").
+6. Formate os nomes com iniciais maiúsculas (Title Case).
+`;
+
+  return chamarGeminiComRetry(
+    [
+      prompt,
+      {
+        inlineData: {
+          data: bufferArquivo.toString('base64'),
+          mimeType,
+        },
+      },
+    ],
+    schemaComprovante
+  );
+}
+
+async function interpretarComandoNatural(textoMensagem) {
+  const cotasAtuais = obterTodasCotas()
+    .map((c, idx) => `${String(idx + 1).padStart(2, '0')} - ${c.nome}`)
+    .join('\n');
+
+  const prompt = `
+Você interpreta solicitações no grupo de administração do bolão da Mega-Sena.
+Lista atual de cotas:
+${cotasAtuais || '(Lista vazia)'}
+
+Mensagem recebida: "${textoMensagem}"
+
+Identifique a ação solicitada:
+- "adicionar_dinheiro": quando pedir para colocar/adicionar alguém que pagou em dinheiro ou sem comprovante (ex: "coloca 2 cotas pro Seu Antônio no dinheiro", "adiciona o João").
+- "editar": quando pedir para trocar/alterar/corrigir o nome de uma cota (ex: "trocar cota 4 pelo nome Mauricio", "muda a última pra Carlos", "troca a cota da Maria para Ana"). Se citar posição relativa ("última", "penúltima") ou o nome antigo em vez do número, descubra o numero_cota exato olhando a lista atual acima.
+- "remover": quando pedir para apagar/excluir/tirar uma cota (ex: "apaga a cota 3", "remove a última", "tira o número 5").
+- "mostrar_lista": quando pedir para ver/enviar/atualizar a lista (ex: "manda a lista", "lista", "como tá a lista?").
+- "limpar": apenas se pedir explicitamente para zerar/limpar/apagar toda a lista para um novo bolão/concurso.
+- "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar a lista.
+
+Formate nomes em Title Case.
+`;
+
+  return chamarGeminiComRetry([prompt], schemaComandoNatural);
+}
+
+function pareceComandoDeBolao(texto) {
+  const gatilhos =
+    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última)\b/i;
+  return gatilhos.test(texto);
+}
+
+// --- BOT WHATSAPP ---
+async function iniciarBot() {
+  const { state, saveCreds } = await useMultiFileAuthState(
+    path.join(PASTA_DADOS, 'auth_info_baileys')
+  );
+
+  const sock = makeWASocket({
+    auth: state,
+    logger: pino({ level: 'silent' }),
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      console.log('Escaneie o QR Code abaixo no WhatsApp:');
+      qrcode.generate(qr, { small: true });
+    }
+    if (connection === 'close') {
+      const reconectar = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+      if (reconectar) iniciarBot();
+    } else if (connection === 'open') {
+      console.log(`Bot do Bolão conectado e pronto! (Dados em: ${PASTA_DADOS})`);
+    }
+  });
+
+  async function enviarResposta(chatId, texto, msgOriginal = null) {
+    const sentMsg = await sock.sendMessage(
+      chatId,
+      { text: texto },
+      msgOriginal ? { quoted: msgOriginal } : {}
+    );
+    if (sentMsg?.key?.id) {
+      mensagensBot.add(sentMsg.key.id);
+    }
+  }
+
+  function agendarRespostaConsolidada(chatId, msgReferencia) {
+    if (timerEnvioLote) {
+      clearTimeout(timerEnvioLote);
+    }
+
+    timerEnvioLote = setTimeout(async () => {
+      if (comprovantesPendentes > 0) return;
+
+      const { processados, valorTotal, duplicados, ignorados, erros } = resumoLoteAtual;
+      resumoLoteAtual = { processados: 0, valorTotal: 0, duplicados: 0, ignorados: 0, erros: 0 };
+
+      if (processados === 0 && duplicados === 0 && erros === 0) return;
+
+      let cabecalhoResumo = '';
+      if (processados === 1 && duplicados === 0 && erros === 0) {
+        cabecalhoResumo = `✅ Comprovante de *R$ ${valorTotal.toFixed(2)}* registrado!`;
+      } else {
+        const linhasStatus = [];
+        if (processados > 0) {
+          linhasStatus.push(
+            `✅ *${processados} comprovante(s)* registrado(s) (Total: *R$ ${valorTotal.toFixed(2)}*)`
+          );
+        }
+        if (duplicados > 0) {
+          linhasStatus.push(`⚠️ *${duplicados}* duplicado(s) ignorado(s)`);
+        }
+        if (ignorados > 0) {
+          linhasStatus.push(`ℹ️ *${ignorados}* arquivo(s) não reconhecido(s) como comprovante`);
+        }
+        if (erros > 0) {
+          linhasStatus.push(`❌ *${erros}* erro(s) de leitura`);
+        }
+        cabecalhoResumo = linhasStatus.join('\n');
+      }
+
+      await enviarResposta(
+        chatId,
+        `${cabecalhoResumo}\n\n${gerarTextoListaOficial()}`,
+        processados === 1 ? msgReferencia : null
+      );
+    }, 2500);
+  }
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+
+    for (const msg of messages) {
+      try {
+        if (!msg.message) continue;
+
+        if (mensagensBot.has(msg.key.id)) {
+          mensagensBot.delete(msg.key.id);
+          continue;
+        }
+
+        const chatId = msg.key.remoteJid;
+
+        if (chatId.endsWith('@g.us') && !ID_GRUPO_BOLAO) {
+          console.log(`[NOVO GRUPO DETECTADO] ID: ${chatId}`);
+        }
+
+        if (!ID_GRUPO_BOLAO || chatId !== ID_GRUPO_BOLAO) continue;
+
+        const conteudoReal =
+          msg.message.ephemeralMessage?.message ||
+          msg.message.viewOnceMessage?.message ||
+          msg.message.viewOnceMessageV2?.message ||
+          msg.message.documentWithCaptionMessage?.message ||
+          msg.message;
+
+        const tipoMsg = Object.keys(conteudoReal)[0];
+
+        // 1. INTERPRETAÇÃO DE CONVERSA NATURAL
+        const textoMsg =
+          conteudoReal.conversation ||
+          conteudoReal.extendedTextMessage?.text ||
+          '';
+
+        if (textoMsg.trim() && pareceComandoDeBolao(textoMsg)) {
+          filaProcessamento = filaProcessamento.then(async () => {
+            try {
+              console.log(`Interpretando solicitação: "${textoMsg}"`);
+              const comando = await interpretarComandoNatural(textoMsg);
+
+              if (comando.acao === 'ignorar') return;
+
+              if (comando.acao === 'mostrar_lista') {
+                await enviarResposta(chatId, gerarTextoListaOficial());
+                return;
+              }
+
+              if (comando.acao === 'adicionar_dinheiro') {
+                const qtd = Math.max(1, comando.quantidade || 1);
+                if (!comando.nome) {
+                  await enviarResposta(
+                    chatId,
+                    '⚠️ Não identifiquei o nome da pessoa para adicionar.',
+                    msg
+                  );
+                  return;
+                }
+                const nomes = Array(qtd).fill(comando.nome);
+                adicionarCotasNoBanco(nomes, qtd * VALOR_COTA, 'Dinheiro');
+                await enviarResposta(
+                  chatId,
+                  `💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${comando.nome}*.\n\n` +
+                    gerarTextoListaOficial(),
+                  msg
+                );
+                console.log(`💵 Adicionado em dinheiro: ${qtd}x ${comando.nome}`);
+                return;
+              }
+
+              if (comando.acao === 'editar') {
+                const cotas = obterTodasCotas();
+                const pos = comando.numero_cota;
+                if (!pos || pos < 1 || pos > cotas.length || !comando.nome) {
+                  await enviarResposta(
+                    chatId,
+                    '⚠️ Não encontrei essa cota na lista para alterar.',
+                    msg
+                  );
+                  return;
+                }
+                const cotaAlvo = cotas[pos - 1];
+                db.prepare('UPDATE cotas SET nome = ? WHERE id = ?').run(comando.nome, cotaAlvo.id);
+                await enviarResposta(
+                  chatId,
+                  `✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${comando.nome}*.\n\n` +
+                    gerarTextoListaOficial(),
+                  msg
+                );
+                console.log(`✏️ Cota ${pos} alterada para ${comando.nome}`);
+                return;
+              }
+
+              if (comando.acao === 'remover') {
+                const cotas = obterTodasCotas();
+                const pos = comando.numero_cota;
+                if (!pos || pos < 1 || pos > cotas.length) {
+                  await enviarResposta(
+                    chatId,
+                    '⚠️ Não encontrei o número dessa cota para remover.',
+                    msg
+                  );
+                  return;
+                }
+                const cotaAlvo = cotas[pos - 1];
+                db.prepare('DELETE FROM cotas WHERE id = ?').run(cotaAlvo.id);
+                await enviarResposta(
+                  chatId,
+                  `🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.\n\n` +
+                    gerarTextoListaOficial(),
+                  msg
+                );
+                console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
+                return;
+              }
+
+              if (comando.acao === 'limpar') {
+                db.exec("DELETE FROM cotas; DELETE FROM sqlite_sequence WHERE name='cotas';");
+                await enviarResposta(chatId, '🧹 Lista zerada para um novo concurso!', msg);
+                console.log('🧹 Lista zerada.');
+                return;
+              }
+            } catch (erroCmd) {
+              console.error('Erro ao interpretar comando natural:', erroCmd);
+            }
+          });
+        }
+
+        // 2. COMPROVANTES EM LOTE OU INDIVIDUAL (IMAGEM OU PDF)
+        const ehImagem = tipoMsg === 'imageMessage';
+        const ehPdf =
+          tipoMsg === 'documentMessage' &&
+          conteudoReal.documentMessage?.mimetype === 'application/pdf';
+
+        if (ehImagem || ehPdf) {
+          comprovantesPendentes++;
+          if (timerEnvioLote) clearTimeout(timerEnvioLote);
+
+          filaProcessamento = filaProcessamento.then(async () => {
+            const legenda =
+              conteudoReal.imageMessage?.caption ||
+              conteudoReal.documentMessage?.caption ||
+              '';
+
+            const mimeType = ehImagem
+              ? conteudoReal.imageMessage.mimetype
+              : 'application/pdf';
+
+            try {
+              console.log(
+                `Lendo comprovante com Gemini... (Restantes na fila: ${comprovantesPendentes})`
+              );
+              const msgParaDownload = { ...msg, message: conteudoReal };
+              const buffer = await downloadMediaMessage(msgParaDownload, 'buffer', {});
+              const resultado = await analisarComprovanteComIA(buffer, mimeType, legenda);
+
+              if (!resultado.eh_comprovante_valido || resultado.beneficiarios.length === 0) {
+                console.log('Arquivo ignorado (não é comprovante válido).');
+                resumoLoteAtual.ignorados++;
+                return;
+              }
+
+              if (transacaoJaExiste(resultado.id_transacao)) {
+                console.log(`⚠️ Comprovante duplicado bloqueado (${resultado.id_transacao}).`);
+                resumoLoteAtual.duplicados++;
+                return;
+              }
+
+              adicionarCotasNoBanco(
+                resultado.beneficiarios,
+                resultado.valor_total,
+                'Pix',
+                resultado.id_transacao
+              );
+
+              resumoLoteAtual.processados++;
+              resumoLoteAtual.valorTotal += resultado.valor_total;
+
+              console.log(
+                `✅ Lido: R$ ${resultado.valor_total.toFixed(2)} -> ${resultado.beneficiarios.join(', ')}`
+              );
+            } catch (erro) {
+              console.error('Erro ao processar comprovante:', erro);
+              resumoLoteAtual.erros++;
+            } finally {
+              comprovantesPendentes--;
+              if (comprovantesPendentes === 0) {
+                agendarRespostaConsolidada(chatId, msg);
+              }
+            }
+          });
+        }
+      } catch (erroGeral) {
+        console.error('Erro ao processar evento de mensagem:', erroGeral);
+      }
+    }
+  });
+}
+
+iniciarBot();
