@@ -211,7 +211,7 @@ async function chamarGeminiComRetry(contents, schema) {
             responseMimeType: 'application/json',
             responseSchema: schema,
             httpOptions: {
-              timeout: 8000, // Cancela se passar de 8s para não travar a fila
+              timeout: 12000, // Mínimo exigido pela API do Gemini é 10s (10000ms)
             },
           },
         });
