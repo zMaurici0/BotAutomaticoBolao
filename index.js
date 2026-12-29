@@ -607,7 +607,10 @@ async function iniciarBot() {
           msg.message.documentWithCaptionMessage?.message ||
           msg.message;
 
-        const tipoMsg = Object.keys(conteudoReal)[0];
+        console.log(
+          `[MSG GRUPO] De: ${msg.key.participant || msg.key.remoteJid} | Chaves:`,
+          Object.keys(conteudoReal)
+        );
 
         // 1. INTERPRETAÇÃO DE CONVERSA NATURAL
         const textoMsg =
@@ -638,7 +641,7 @@ async function iniciarBot() {
           });
         }
 
-        // COMANDOS POR ÁUDIO
+        // COMANDOS POR ÁUDIO (Qualquer participante do grupo)
         const audioMsg = conteudoReal.audioMessage;
         if (audioMsg) {
           if (audioMsg.seconds > DURACAO_MAX_AUDIO_S) continue;
@@ -649,7 +652,7 @@ async function iniciarBot() {
               const buffer = await downloadMediaMessage(msgParaDownload, 'buffer', {});
               const respostaIA = await interpretarComandoNatural('', {
                 data: buffer.toString('base64'),
-                mimeType: audioMsg.mimetype.split(';')[0],
+                mimeType: audioMsg.mimetype.split(';')[0], // "audio/ogg; codecs=opus" -> "audio/ogg"
               });
               const listaAcoes = (respostaIA.acoes || []).map((a) => a.acao).join(', ');
               console.log(`🎤 Áudio: "${respostaIA.transcricao}" -> [${listaAcoes}]`);
@@ -667,10 +670,10 @@ async function iniciarBot() {
           continue;
         }
 
-        // 2. COMPROVANTES EM LOTE OU INDIVIDUAL (IMAGEM OU PDF)
-        const ehImagem = tipoMsg === 'imageMessage';
+        // 2. COMPROVANTES EM LOTE OU INDIVIDUAL (IMAGEM OU PDF DE QUALQUER MEMBRO)
+        const ehImagem = Boolean(conteudoReal.imageMessage);
         const ehPdf =
-          tipoMsg === 'documentMessage' &&
+          Boolean(conteudoReal.documentMessage) &&
           conteudoReal.documentMessage?.mimetype === 'application/pdf';
 
         if (ehImagem || ehPdf) {
@@ -725,6 +728,7 @@ async function iniciarBot() {
               resumoLoteAtual.erros++;
             } finally {
               comprovantesPendentes--;
+              // O intervalo entre chamadas à IA é controlado em chamarGeminiComRetry
               if (comprovantesPendentes === 0) {
                 agendarRespostaConsolidada(chatId, msg);
               }
