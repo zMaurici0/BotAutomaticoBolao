@@ -52,12 +52,17 @@ let resumoLoteAtual = {
   erros: 0,
 };
 
-// Apenas os modelos Flash que responderam com sucesso na sua conta
+// Flash-Lite primeiro (cota diária bem maior); Flash só como reserva
 const MODELOS_ATIVOS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite', // será desligado em 07/05/2027
   'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.5-flash',
 ];
+
+const INTERVALO_MIN_MS = 7000; // fica abaixo de 10 chamadas por minuto
+const bloqueadoAte = new Map(); // modelo -> horário em que pode ser usado de novo
+let ultimaChamada = 0;
+const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // --- LIMPEZA DE ARQUIVOS DE CHAVES ANTIGAS DO BAILEYS (EVITA LOTAR OS 500 MB) ---
 function limparChavesAntigasBaileys(pastaAuth) {
@@ -194,14 +199,17 @@ MAURO NUNES MOTA
   return cabecalho + linhas.join('\n');
 }
 
-// --- CHAMADAS GEMINI COM FALLBACK RÁPIDO E CONTROLE DE 429 ---
+// --- CHAMADAS GEMINI COM FALLBACK E CONTROLE DE COTA (429) ---
 async function chamarGeminiComRetry(contents, schema) {
-  let ultimoErro;
+  let ultimoErro = new Error('Todos os modelos do Gemini estão sem cota no momento.');
 
   for (let tentativa = 0; tentativa < 3; tentativa++) {
-    let tomou429 = false;
-
     for (const modelo of MODELOS_ATIVOS) {
+      if ((bloqueadoAte.get(modelo) || 0) > Date.now()) continue;
+
+      await dormir(Math.max(0, ultimaChamada + INTERVALO_MIN_MS - Date.now()));
+      ultimaChamada = Date.now();
+
       try {
         console.log(`Tentando modelo: ${modelo}...`);
         const response = await ai.models.generateContent({
@@ -210,26 +218,29 @@ async function chamarGeminiComRetry(contents, schema) {
           config: {
             responseMimeType: 'application/json',
             responseSchema: schema,
-            httpOptions: {
-              timeout: 12000, // Mínimo exigido pela API do Gemini é 10s (10000ms)
-            },
+            httpOptions: { timeout: 20000 },
           },
         });
         return JSON.parse(response.text);
       } catch (erro) {
         ultimoErro = erro;
+        console.log(`⚠️ ${modelo} (${erro.status || erro.name}): ${erro.message}`);
+
         if (erro.status === 429) {
-          tomou429 = true;
-          console.log(`⚠️ ${modelo} no limite de cota (429).`);
-        } else {
-          console.log(`⚠️ ${modelo} falhou (${erro.status || erro.name}). Pulando...`);
+          const diaria = /PerDay/i.test(erro.message);
+          const segundos = Number(erro.message.match(/retryDelay\D+(\d+)/)?.[1] ?? 30);
+          // cota diária: só tenta de novo em 1h; por minuto: espera o que a API pediu
+          bloqueadoAte.set(modelo, Date.now() + (diaria ? 3600_000 : (segundos + 1) * 1000));
+        } else if (erro.status === 404) {
+          bloqueadoAte.set(modelo, Infinity); // modelo não disponível
         }
       }
     }
 
-    const esperaMs = tomou429 ? 12000 : 2000;
-    console.log(`Aguardando ${esperaMs / 1000}s antes da próxima rodada...`);
-    await new Promise((r) => setTimeout(r, esperaMs));
+    const proximo = Math.min(...MODELOS_ATIVOS.map((m) => bloqueadoAte.get(m) || 0));
+    const espera = proximo - Date.now();
+    if (espera > 90_000) break; // não adianta insistir agora
+    if (tentativa < 2) await dormir(Math.max(2000, espera));
   }
 
   throw ultimoErro;
@@ -592,11 +603,9 @@ async function iniciarBot() {
               resumoLoteAtual.erros++;
             } finally {
               comprovantesPendentes--;
+              // O intervalo entre chamadas à IA é controlado em chamarGeminiComRetry
               if (comprovantesPendentes === 0) {
                 agendarRespostaConsolidada(chatId, msg);
-              } else {
-                // Evita estourar o limite por minuto ao processar lotes grandes
-                await new Promise((r) => setTimeout(r, 1200));
               }
             }
           });
