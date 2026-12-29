@@ -16,6 +16,14 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const ID_GRUPO_BOLAO = process.env.ID_GRUPO_BOLAO || '';
 const VALOR_COTA = 25.0;
 
+const CABECALHO_PADRAO = `🛑🛑🛑🛑🛑
+VALOR DA APOSTA 
+1 COTA R$ 25,00
+2 COTA R$ 50,00
+3 COTA R$ 75,00
+PIX 6799614-5924
+MAURO NUNES MOTA`;
+
 // Usa '/app/dados' no Volume do Railway ou a pasta local '.' no Windows
 const PASTA_DADOS = process.env.PASTA_DADOS || '.';
 if (!fs.existsSync(PASTA_DADOS)) {
@@ -36,7 +44,17 @@ db.exec(`
     id_transacao TEXT,
     criado_em DATETIME DEFAULT CURRENT_TIMESTAMP
   );
+  CREATE TABLE IF NOT EXISTS config (
+    chave TEXT PRIMARY KEY,
+    valor TEXT NOT NULL
+  );
 `);
+
+// Garante que o cabeçalho inicial exista no banco
+db.prepare('INSERT OR IGNORE INTO config (chave, valor) VALUES (?, ?)').run(
+  'cabecalho',
+  CABECALHO_PADRAO
+);
 
 const mensagensBot = new Set();
 let filaProcessamento = Promise.resolve();
@@ -129,33 +147,68 @@ const schemaComprovante = {
 const schemaComandoNatural = {
   type: Type.OBJECT,
   properties: {
-    acao: {
-      type: Type.STRING,
-      enum: ['adicionar_dinheiro', 'editar', 'remover', 'mostrar_lista', 'limpar', 'ignorar'],
-      description:
-        'A ação solicitada. Use "ignorar" apenas se for conversa aleatória sem relação com gerenciar ou consultar o bolão.',
-    },
-    quantidade: {
-      type: Type.INTEGER,
-      description: 'Quantidade de cotas (usado em adicionar_dinheiro). Padrão 1.',
-    },
-    numero_cota: {
-      type: Type.INTEGER,
-      description: 'Número da posição da cota na lista (usado em editar ou remover).',
-    },
     transcricao: {
       type: Type.STRING,
       description: 'Transcrição do áudio, quando a mensagem for um áudio.',
     },
-    nome: {
-      type: Type.STRING,
-      description: 'Nome da pessoa (usado em adicionar_dinheiro ou o novo nome em editar).',
+    acoes: {
+      type: Type.ARRAY,
+      description:
+        'Lista ordenada de todas as ações solicitadas na mensagem. Se for conversa aleatória sem relação com o bolão, retorne apenas 1 item com acao="ignorar".',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          acao: {
+            type: Type.STRING,
+            enum: [
+              'adicionar_dinheiro',
+              'editar',
+              'remover',
+              'alterar_cabecalho',
+              'resetar_cabecalho',
+              'mostrar_lista',
+              'limpar',
+              'ignorar',
+            ],
+            description: 'A ação solicitada.',
+          },
+          quantidade: {
+            type: Type.INTEGER,
+            description: 'Quantidade de cotas (usado em adicionar_dinheiro). Padrão 1.',
+          },
+          numero_cota: {
+            type: Type.INTEGER,
+            description: 'Número da posição da cota na lista (usado em editar ou remover).',
+          },
+          nome: {
+            type: Type.STRING,
+            description: 'Nome da pessoa (usado em adicionar_dinheiro ou o novo nome em editar).',
+          },
+          novo_cabecalho: {
+            type: Type.STRING,
+            description:
+              'O texto completo e atualizado do cabeçalho da lista (usado em alterar_cabecalho), mantendo todas as linhas e emojis que não foram alterados.',
+          },
+        },
+        required: ['acao'],
+      },
     },
   },
-  required: ['acao'],
+  required: ['acoes'],
 };
 
 // --- FUNÇÕES DE BANCO ---
+function obterCabecalhoAtual() {
+  const row = db.prepare('SELECT valor FROM config WHERE chave = ?').get('cabecalho');
+  return row ? row.valor : CABECALHO_PADRAO;
+}
+
+function salvarCabecalho(novoTexto) {
+  db.prepare(
+    'INSERT INTO config (chave, valor) VALUES (?, ?) ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor'
+  ).run('cabecalho', novoTexto.trim());
+}
+
 function transacaoJaExiste(idTransacao) {
   if (!idTransacao || idTransacao.trim() === '') return false;
   const row = db
@@ -181,16 +234,7 @@ function obterTodasCotas() {
 
 function gerarTextoListaOficial() {
   const cotas = obterTodasCotas();
-
-  const cabecalho = `🛑🛑🛑🛑🛑
-VALOR DA APOSTA 
-1 COTA R$ 25,00
-2 COTA R$ 50,00
-3 COTA R$ 75,00
-PIX 6799614-5924
-MAURO NUNES MOTA
-
-`;
+  const cabecalho = obterCabecalhoAtual() + '\n\n';
 
   if (cotas.length === 0) {
     return cabecalho + '_Nenhuma cota registrada ainda._';
@@ -234,17 +278,16 @@ async function chamarGeminiComRetry(contents, schema) {
         if (erro.status === 429) {
           const diaria = /PerDay/i.test(erro.message);
           const segundos = Number(erro.message.match(/retryDelay\D+(\d+)/)?.[1] ?? 30);
-          // cota diária: só tenta de novo em 1h; por minuto: espera o que a API pediu
           bloqueadoAte.set(modelo, Date.now() + (diaria ? 3600_000 : (segundos + 1) * 1000));
         } else if (erro.status === 404) {
-          bloqueadoAte.set(modelo, Infinity); // modelo não disponível
+          bloqueadoAte.set(modelo, Infinity);
         }
       }
     }
 
     const proximo = Math.min(...MODELOS_ATIVOS.map((m) => bloqueadoAte.get(m) || 0));
     const espera = proximo - Date.now();
-    if (espera > 90_000) break; // não adianta insistir agora
+    if (espera > 90_000) break;
     if (tentativa < 2) await dormir(Math.max(2000, espera));
   }
 
@@ -280,30 +323,41 @@ Regras:
 }
 
 async function interpretarComandoNatural(textoMensagem, audio = null) {
+  const cabecalhoAtual = obterCabecalhoAtual();
   const cotasAtuais = obterTodasCotas()
     .map((c, idx) => `${String(idx + 1).padStart(2, '0')} - ${c.nome}`)
     .join('\n');
 
   const prompt = `
 Você interpreta solicitações no grupo de administração do bolão da Mega-Sena.
+
+Cabeçalho atual da lista:
+"""
+${cabecalhoAtual}
+"""
+
 Lista atual de cotas:
 ${cotasAtuais || '(Lista vazia)'}
 
 ${
   audio
-    ? 'A mensagem recebida é o ÁUDIO anexado, em português do Brasil. Transcreva em "transcricao" e interprete o pedido. Se não entender com clareza o nome ou o número, use "ignorar".'
+    ? 'A mensagem recebida é o ÁUDIO anexado, em português do Brasil. Transcreva em "transcricao" e interprete todas as ações pedidas. Se não entender com clareza o nome ou o número, retorne apenas acao="ignorar".'
     : `Mensagem recebida: "${textoMensagem}"`
 }
 
-Identifique a ação solicitada:
-- "adicionar_dinheiro": quando pedir para colocar/adicionar alguém que pagou em dinheiro ou sem comprovante (ex: "coloca 2 cotas pro Seu Antônio no dinheiro", "adiciona o João").
-- "editar": quando pedir para trocar/alterar/corrigir o nome de uma cota (ex: "trocar cota 4 pelo nome Mauricio", "muda a última pra Carlos", "troca a cota da Maria para Ana"). Se citar posição relativa ("última", "penúltima") ou o nome antigo em vez do número, descubra o numero_cota exato olhando a lista atual acima.
-- "remover": quando pedir para apagar/excluir/tirar uma cota (ex: "apaga a cota 3", "remove a última", "tira o número 5").
-- "mostrar_lista": quando pedir para ver/enviar/atualizar a lista (ex: "manda a lista", "lista", "como tá a lista?").
-- "limpar": apenas se pedir explicitamente para zerar/limpar/apagar toda a lista para um novo bolão/concurso.
-- "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar a lista.
+IMPORTANTE: Uma única mensagem pode conter MÚLTIPLAS ações (ex: "remova as cotas 03 e 05" = 2 ações "remover", uma para numero_cota=3 e outra para numero_cota=5; ou "remova a cota 03 e adicione uma cota para Mauro" = 1 "remover" + 1 "adicionar_dinheiro"). Retorne TODAS as ações identificadas no array "acoes", sempre usando os números da lista atual acima como referência.
 
-Formate nomes em Title Case.
+Tipos de ação:
+- "adicionar_dinheiro": colocar/adicionar alguém que pagou em dinheiro ou sem comprovante (ex: "coloca 2 cotas pro Seu Antônio no dinheiro", "adiciona uma cota para Mauro").
+- "editar": trocar/alterar/corrigir o nome de uma cota (ex: "trocar cota 4 pelo nome Mauricio", "muda a última pra Carlos", "troca a cota da Maria para Ana"). Se citar posição relativa ("última", "penúltima") ou o nome antigo em vez do número, descubra o numero_cota exato olhando a lista atual acima.
+- "remover": apagar/excluir/tirar uma cota (ex: "apaga a cota 3", "remove a última", "tira o número 5").
+- "alterar_cabecalho": quando pedir para editar, mudar ou substituir qualquer parte do cabeçalho/texto padrão acima da lista (ex: mudar chave Pix, nome do titular, valor das cotas no texto, título ou enviar o novo texto completo do cabeçalho). Preencha "novo_cabecalho" com o texto COMPLETO resultante do cabeçalho (preservando linhas não mencionadas).
+- "resetar_cabecalho": quando pedir para voltar o cabeçalho/texto padrão ao original.
+- "mostrar_lista": quando pedir para ver/enviar/atualizar a lista.
+- "limpar": apenas se pedir explicitamente para zerar/limpar/apagar toda a lista de participantes para um novo bolão/concurso.
+- "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar a lista/cabeçalho.
+
+Formate nomes de participantes em Title Case.
 `;
 
   return chamarGeminiComRetry(audio ? [prompt, { inlineData: audio }] : [prompt], schemaComandoNatural);
@@ -311,7 +365,7 @@ Formate nomes em Title Case.
 
 function pareceComandoDeBolao(texto) {
   const gatilhos =
-    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última)\b/i;
+    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular)\b/i;
   return gatilhos.test(texto);
 }
 
@@ -415,88 +469,115 @@ async function iniciarBot() {
     }, 800);
   }
 
-  async function executarComando(comando, chatId, msg) {
-    if (comando.acao === 'ignorar') return;
+  async function executarAcoes(acoes, chatId, msg, veioDeAudio = false) {
+    if (!Array.isArray(acoes) || acoes.length === 0) return;
 
-    if (comando.acao === 'mostrar_lista') {
-      await enviarResposta(chatId, gerarTextoListaOficial());
+    const validas = acoes.filter((a) => a && a.acao && a.acao !== 'ignorar');
+    if (validas.length === 0) return;
+
+    if (veioDeAudio && validas.some((a) => a.acao === 'limpar')) {
+      await enviarResposta(chatId, '⚠️ Para zerar a lista, peça por texto.', msg);
       return;
     }
 
-    if (comando.acao === 'adicionar_dinheiro') {
-      const qtd = Math.max(1, comando.quantidade || 1);
-      if (!comando.nome) {
-        await enviarResposta(
-          chatId,
-          '⚠️ Não identifiquei o nome da pessoa para adicionar.',
-          msg
-        );
-        return;
+    // Ordena remoções do maior índice para o menor para não deslocar posições antes de apagar
+    const remocoes = validas
+      .filter((a) => a.acao === 'remover')
+      .sort((a, b) => (b.numero_cota || 0) - (a.numero_cota || 0));
+    const outras = validas.filter((a) => a.acao !== 'remover');
+    const filaOrdenada = [...remocoes, ...outras];
+
+    const logsFeedback = [];
+    let exibirListaAoFinal = false;
+
+    for (const cmd of filaOrdenada) {
+      if (cmd.acao === 'mostrar_lista') {
+        exibirListaAoFinal = true;
+        continue;
       }
-      const nomes = Array(qtd).fill(comando.nome);
-      adicionarCotasNoBanco(nomes, qtd * VALOR_COTA, 'Dinheiro');
-      await enviarResposta(
-        chatId,
-        `💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${comando.nome}*.\n\n` +
-          gerarTextoListaOficial(),
-        msg
-      );
-      console.log(`💵 Adicionado em dinheiro: ${qtd}x ${comando.nome}`);
-      return;
-    }
 
-    if (comando.acao === 'editar') {
-      const cotas = obterTodasCotas();
-      const pos = comando.numero_cota;
-      if (!pos || pos < 1 || pos > cotas.length || !comando.nome) {
-        await enviarResposta(
-          chatId,
-          '⚠️ Não encontrei essa cota na lista para alterar.',
-          msg
-        );
-        return;
+      if (cmd.acao === 'limpar') {
+        db.exec("DELETE FROM cotas; DELETE FROM sqlite_sequence WHERE name='cotas';");
+        logsFeedback.push('🧹 Lista zerada para um novo concurso!');
+        console.log('🧹 Lista zerada.');
+        continue;
       }
-      const cotaAlvo = cotas[pos - 1];
-      db.prepare('UPDATE cotas SET nome = ? WHERE id = ?').run(comando.nome, cotaAlvo.id);
-      await enviarResposta(
-        chatId,
-        `✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${comando.nome}*.\n\n` +
-          gerarTextoListaOficial(),
-        msg
-      );
-      console.log(`✏️ Cota ${pos} alterada para ${comando.nome}`);
-      return;
-    }
 
-    if (comando.acao === 'remover') {
-      const cotas = obterTodasCotas();
-      const pos = comando.numero_cota;
-      if (!pos || pos < 1 || pos > cotas.length) {
-        await enviarResposta(
-          chatId,
-          '⚠️ Não encontrei o número dessa cota para remover.',
-          msg
-        );
-        return;
+      if (cmd.acao === 'alterar_cabecalho') {
+        if (!cmd.novo_cabecalho || !cmd.novo_cabecalho.trim()) {
+          logsFeedback.push('⚠️ Não entendi o novo texto do cabeçalho.');
+          continue;
+        }
+        salvarCabecalho(cmd.novo_cabecalho);
+        logsFeedback.push('📝 Cabeçalho da lista atualizado!');
+        exibirListaAoFinal = true;
+        console.log('📝 Cabeçalho atualizado.');
+        continue;
       }
-      const cotaAlvo = cotas[pos - 1];
-      db.prepare('DELETE FROM cotas WHERE id = ?').run(cotaAlvo.id);
-      await enviarResposta(
-        chatId,
-        `🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.\n\n` +
-          gerarTextoListaOficial(),
-        msg
-      );
-      console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
-      return;
+
+      if (cmd.acao === 'resetar_cabecalho') {
+        salvarCabecalho(CABECALHO_PADRAO);
+        logsFeedback.push('🔄 Cabeçalho restaurado para o texto padrão!');
+        exibirListaAoFinal = true;
+        console.log('🔄 Cabeçalho restaurado.');
+        continue;
+      }
+
+      if (cmd.acao === 'remover') {
+        const cotas = obterTodasCotas();
+        const pos = cmd.numero_cota;
+        if (!pos || pos < 1 || pos > cotas.length) {
+          logsFeedback.push(`⚠️ Não encontrei a cota *${pos ?? '?'}* para remover.`);
+          continue;
+        }
+        const cotaAlvo = cotas[pos - 1];
+        db.prepare('DELETE FROM cotas WHERE id = ?').run(cotaAlvo.id);
+        logsFeedback.push(`🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.`);
+        exibirListaAoFinal = true;
+        console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
+        continue;
+      }
+
+      if (cmd.acao === 'editar') {
+        const cotas = obterTodasCotas();
+        const pos = cmd.numero_cota;
+        if (!pos || pos < 1 || pos > cotas.length || !cmd.nome) {
+          logsFeedback.push(`⚠️ Não encontrei a cota *${pos ?? '?'}* para alterar.`);
+          continue;
+        }
+        const cotaAlvo = cotas[pos - 1];
+        db.prepare('UPDATE cotas SET nome = ? WHERE id = ?').run(cmd.nome, cotaAlvo.id);
+        logsFeedback.push(`✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${cmd.nome}*.`);
+        exibirListaAoFinal = true;
+        console.log(`✏️ Cota ${pos} alterada para ${cmd.nome}`);
+        continue;
+      }
+
+      if (cmd.acao === 'adicionar_dinheiro') {
+        const qtd = Math.max(1, cmd.quantidade || 1);
+        if (!cmd.nome) {
+          logsFeedback.push('⚠️ Não identifiquei o nome da pessoa para adicionar.');
+          continue;
+        }
+        const nomes = Array(qtd).fill(cmd.nome);
+        adicionarCotasNoBanco(nomes, qtd * VALOR_COTA, 'Dinheiro');
+        logsFeedback.push(`💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${cmd.nome}*.`);
+        exibirListaAoFinal = true;
+        console.log(`💵 Adicionado em dinheiro: ${qtd}x ${cmd.nome}`);
+        continue;
+      }
     }
 
-    if (comando.acao === 'limpar') {
-      db.exec("DELETE FROM cotas; DELETE FROM sqlite_sequence WHERE name='cotas';");
-      await enviarResposta(chatId, '🧹 Lista zerada para um novo concurso!', msg);
-      console.log('🧹 Lista zerada.');
-      return;
-    }
+    if (logsFeedback.length === 0 && !exibirListaAoFinal) return;
+
+    const cabecalhoMsg = logsFeedback.join('\n');
+    const corpoMsg = exibirListaAoFinal
+      ? cabecalhoMsg
+        ? `${cabecalhoMsg}\n\n${gerarTextoListaOficial()}`
+        : gerarTextoListaOficial()
+      : cabecalhoMsg;
+
+    await enviarResposta(chatId, corpoMsg, logsFeedback.length > 0 ? msg : null);
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -549,9 +630,8 @@ async function iniciarBot() {
           filaProcessamento = filaProcessamento.then(async () => {
             try {
               console.log(`Interpretando solicitação: "${textoMsg}"`);
-              const comando = await interpretarComandoNatural(textoMsg);
-
-              await executarComando(comando, chatId, msg);
+              const respostaIA = await interpretarComandoNatural(textoMsg);
+              await executarAcoes(respostaIA.acoes, chatId, msg, false);
             } catch (erroCmd) {
               console.error('Erro ao interpretar comando natural:', erroCmd);
             }
@@ -567,18 +647,14 @@ async function iniciarBot() {
             try {
               const msgParaDownload = { ...msg, message: conteudoReal };
               const buffer = await downloadMediaMessage(msgParaDownload, 'buffer', {});
-              const comando = await interpretarComandoNatural('', {
+              const respostaIA = await interpretarComandoNatural('', {
                 data: buffer.toString('base64'),
-                mimeType: audioMsg.mimetype.split(';')[0], // "audio/ogg; codecs=opus" -> "audio/ogg"
+                mimeType: audioMsg.mimetype.split(';')[0],
               });
-              console.log(`🎤 Áudio: "${comando.transcricao}" -> ${comando.acao}`);
+              const listaAcoes = (respostaIA.acoes || []).map((a) => a.acao).join(', ');
+              console.log(`🎤 Áudio: "${respostaIA.transcricao}" -> [${listaAcoes}]`);
 
-              // apagar a lista inteira só por texto, para um erro de escuta não zerar o bolão
-              if (comando.acao === 'limpar') {
-                await enviarResposta(chatId, '⚠️ Para zerar a lista, peça por texto.', msg);
-                return;
-              }
-              await executarComando(comando, chatId, msg);
+              await executarAcoes(respostaIA.acoes, chatId, msg, true);
             } catch (erroAudio) {
               console.error('Erro ao processar áudio:', erroAudio);
               await enviarResposta(
@@ -649,7 +725,6 @@ async function iniciarBot() {
               resumoLoteAtual.erros++;
             } finally {
               comprovantesPendentes--;
-              // O intervalo entre chamadas à IA é controlado em chamarGeminiComRetry
               if (comprovantesPendentes === 0) {
                 agendarRespostaConsolidada(chatId, msg);
               }
