@@ -14,15 +14,6 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 // ID do grupo fechado entre você e seu pai
 const ID_GRUPO_BOLAO = process.env.ID_GRUPO_BOLAO || '';
-const VALOR_COTA = 25.0;
-
-const CABECALHO_PADRAO = `🛑🛑🛑🛑🛑
-VALOR DA APOSTA 
-1 COTA R$ 25,00
-2 COTA R$ 50,00
-3 COTA R$ 75,00
-PIX 6799614-5924
-MAURO NUNES MOTA`;
 
 // Usa '/app/dados' no Volume do Railway ou a pasta local '.' no Windows
 const PASTA_DADOS = process.env.PASTA_DADOS || '.';
@@ -50,11 +41,195 @@ db.exec(`
   );
 `);
 
-// Garante que o cabeçalho inicial exista no banco
-db.prepare('INSERT OR IGNORE INTO config (chave, valor) VALUES (?, ?)').run(
-  'cabecalho',
-  CABECALHO_PADRAO
-);
+// Configurações padrão persistidas no SQLite
+const CONFIG_INICIAL = {
+  modalidade: 'megasena',
+  nome_exibicao: '', // vazio = usa o nome automático da modalidade
+  valor_cota: '25',
+  pix: '6799614-5924',
+  titular: 'MAURO NUNES MOTA',
+  concurso_numero: '',
+  concurso_data: '',
+  concurso_premio: '',
+  cabecalho_custom: '', // se preenchido manualmente, sobrescreve o modelo automático
+};
+
+const stmtInitConfig = db.prepare('INSERT OR IGNORE INTO config (chave, valor) VALUES (?, ?)');
+for (const [k, v] of Object.entries(CONFIG_INICIAL)) {
+  stmtInitConfig.run(k, v);
+}
+
+function getConfig(chave) {
+  const row = db.prepare('SELECT valor FROM config WHERE chave = ?').get(chave);
+  return row ? row.valor : CONFIG_INICIAL[chave] ?? '';
+}
+
+function setConfig(chave, valor) {
+  db.prepare(
+    'INSERT INTO config (chave, valor) VALUES (?, ?) ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor'
+  ).run(chave, String(valor));
+}
+
+function getValorCotaAtual() {
+  const val = parseFloat(getConfig('valor_cota'));
+  return Number.isFinite(val) && val > 0 ? val : 25.0;
+}
+
+// --- INTEGRAÇÃO COM API OFICIAL DE LOTERIAS DA CAIXA ---
+const MODALIDADES_CAIXA = {
+  megasena: { slug: 'megasena', nome: 'MEGA SENA', especial: 'MEGA SENA DA VIRADA' },
+  lotofacil: { slug: 'lotofacil', nome: 'LOTOFÁCIL', especial: 'LOTOFÁCIL DA INDEPENDÊNCIA' },
+  quina: { slug: 'quina', nome: 'QUINA', especial: 'QUINA DE SÃO JOÃO' },
+  diadesorte: { slug: 'diadesorte', nome: 'DIA DE SORTE', especial: 'DIA DE SORTE' },
+  lotomania: { slug: 'lotomania', nome: 'LOTOMANIA', especial: 'LOTOMANIA' },
+  duplasena: { slug: 'duplasena', nome: 'DUPLA SENA', especial: 'DUPLA DE PÁSCOA' },
+  timemania: { slug: 'timemania', nome: 'TIMEMANIA', especial: 'TIMEMANIA' },
+  maismilionaria: { slug: 'maismilionaria', nome: '+MILIONÁRIA', especial: '+MILIONÁRIA' },
+};
+
+const MESES_PT = ['JAN', 'FEV', 'MAR', 'ABR', 'MAI', 'JUN', 'JUL', 'AGO', 'SET', 'OUT', 'NOV', 'DEZ'];
+
+function formatarDataCurtaCaixa(dataStr) {
+  // Converte "31/12/2026" -> "31 DEZ 2026"
+  if (!dataStr) return '';
+  const partes = dataStr.split('/');
+  if (partes.length !== 3) return dataStr.toUpperCase();
+  const dia = partes[0].padStart(2, '0');
+  const mesIdx = parseInt(partes[1], 10) - 1;
+  const ano = partes[2];
+  return `${dia} ${MESES_PT[mesIdx] || partes[1]} ${ano}`;
+}
+
+function formatarPremioCaixa(valorNum) {
+  const num = Number(valorNum);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  const formatado = num.toLocaleString('pt-BR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (num >= 1_000_000_000) return `${formatado} Bilhões`;
+  if (num >= 1_000_000) return `${formatado} Milhões`;
+  return `R$ ${formatado}`;
+}
+
+async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspecial = false) {
+  const modKey =
+    modalidadeInput && MODALIDADES_CAIXA[modalidadeInput]
+      ? modalidadeInput
+      : getConfig('modalidade') || 'megasena';
+
+  const infoMod = MODALIDADES_CAIXA[modKey] || MODALIDADES_CAIXA.megasena;
+  setConfig('modalidade', modKey);
+
+  // Endpoints: oficial da Caixa primeiro, espelho público como reserva
+  const urls = [
+    `https://servicebus2.caixa.gov.br/portaldeloterias/api/${infoMod.slug}`,
+    `https://loteriascaixa-api.herokuapp.com/api/${infoMod.slug}/latest`,
+  ];
+
+  let dados = null;
+  for (const url of urls) {
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) continue;
+      dados = await resp.json();
+      if (dados && (dados.numeroConcursoProximo || dados.numero || dados.concurso)) break;
+    } catch {
+      // tenta o próximo endpoint
+    }
+  }
+
+  if (!dados) {
+    return { sucesso: false, modalidade: infoMod.nome };
+  }
+
+  // Normaliza campos entre API oficial da Caixa e API espelho
+  const numProximo =
+    dados.numeroConcursoProximo ||
+    (dados.numero ? Number(dados.numero) + 1 : '') ||
+    (dados.concurso ? Number(dados.concurso) + 1 : '');
+
+  const dataProximo =
+    dados.dataProximoConcurso || dados.proximoConcursoData || dados.data_proximo_concurso || '';
+
+  const valorEstimado =
+    dados.valorEstimadoProximoConcurso ??
+    dados.valorEstimado ??
+    dados.valor_estimado_proximo_concurso ??
+    0;
+
+  const ehEspecial =
+    forcarNomeEspecial ||
+    Boolean(dados.indicadorConcursoEspecial && Number(dados.indicadorConcursoEspecial) > 0);
+
+  const nomeTitulo = ehEspecial ? infoMod.especial : infoMod.nome;
+  const dataFormatada = formatarDataCurtaCaixa(dataProximo);
+  const premioFormatado = formatarPremioCaixa(valorEstimado);
+
+  setConfig('nome_exibicao', nomeTitulo);
+  if (numProximo) setConfig('concurso_numero', String(numProximo));
+  if (dataFormatada) setConfig('concurso_data', dataFormatada);
+  if (premioFormatado) setConfig('concurso_premio', premioFormatado);
+  setConfig('cabecalho_custom', ''); // usa o cabeçalho dinâmico atualizado
+
+  return {
+    sucesso: true,
+    nomeTitulo,
+    numero: numProximo,
+    data: dataFormatada,
+    premio: premioFormatado,
+  };
+}
+
+function formatarReais(valor) {
+  return Number(valor).toLocaleString('pt-BR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function construirCabecalhoDinamico() {
+  const custom = getConfig('cabecalho_custom');
+  if (custom && custom.trim()) return custom.trim();
+
+  const valorCota = getValorCotaAtual();
+  const pix = getConfig('pix');
+  const titular = getConfig('titular');
+  const nomeTitulo = getConfig('nome_exibicao') || 'MEGA SENA';
+  const numConcurso = getConfig('concurso_numero');
+  const dataConcurso = getConfig('concurso_data');
+  const premioConcurso = getConfig('concurso_premio');
+
+  const linhas = [
+    '🛑🛑🛑🛑🛑',
+    'VALOR DA APOSTA ',
+    `1 COTA R$ ${formatarReais(valorCota)}`,
+    `2 COTA R$ ${formatarReais(valorCota * 2)}`,
+    `PIX ${pix}`,
+    titular,
+  ];
+
+  if (numConcurso || nomeTitulo) {
+    linhas.push('');
+    linhas.push(`${nomeTitulo} ${numConcurso}`.trim());
+  }
+
+  if (premioConcurso || dataConcurso) {
+    linhas.push('');
+    const partesRodape = [];
+    if (premioConcurso) partesRodape.push(premioConcurso);
+    if (dataConcurso) partesRodape.push(`DATA ${dataConcurso}`);
+    linhas.push(partesRodape.join('  '));
+  }
+
+  return linhas.join('\n');
+}
 
 const mensagensBot = new Set();
 let filaProcessamento = Promise.resolve();
@@ -77,9 +252,9 @@ const MODELOS_ATIVOS = [
   'gemini-3.8-flash',
 ];
 
-const DURACAO_MAX_AUDIO_S = 60; // áudios maiores são ignorados (economiza cota)
-const INTERVALO_MIN_MS = 7000; // fica abaixo de 10 chamadas por minuto
-const bloqueadoAte = new Map(); // modelo -> horário em que pode ser usado de novo
+const DURACAO_MAX_AUDIO_S = 60;
+const INTERVALO_MIN_MS = 7000;
+const bloqueadoAte = new Map();
 let ultimaChamada = 0;
 const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -89,7 +264,6 @@ function limparChavesAntigasBaileys(pastaAuth) {
     if (!fs.existsSync(pastaAuth)) return;
     const todosArquivos = fs.readdirSync(pastaAuth);
 
-    // Apaga pre-keys excedentes (mantém apenas as 80 mais recentes)
     const preKeys = todosArquivos
       .filter((f) => f.startsWith('pre-key-') && f.endsWith('.json'))
       .map((f) => ({
@@ -102,7 +276,6 @@ function limparChavesAntigasBaileys(pastaAuth) {
       fs.unlinkSync(path.join(pastaAuth, arq.nome));
     }
 
-    // Apaga sender-keys de outros grupos que não são o grupo do bolão
     const idGrupoLimpo = ID_GRUPO_BOLAO.replace('@g.us', '');
     for (const arq of todosArquivos) {
       if (arq.startsWith('sender-key-') && idGrupoLimpo && !arq.includes(idGrupoLimpo)) {
@@ -164,8 +337,9 @@ const schemaComandoNatural = {
               'adicionar_dinheiro',
               'editar',
               'remover',
+              'selecionar_loteria',
+              'alterar_config_bolao',
               'alterar_cabecalho',
-              'resetar_cabecalho',
               'mostrar_lista',
               'limpar',
               'ignorar',
@@ -184,10 +358,53 @@ const schemaComandoNatural = {
             type: Type.STRING,
             description: 'Nome da pessoa (usado em adicionar_dinheiro ou o novo nome em editar).',
           },
+          modalidade: {
+            type: Type.STRING,
+            enum: [
+              'megasena',
+              'lotofacil',
+              'quina',
+              'diadesorte',
+              'lotomania',
+              'duplasena',
+              'timemania',
+              'maismilionaria',
+            ],
+            description: 'Modalidade da loteria (usado em selecionar_loteria).',
+          },
+          eh_especial: {
+            type: Type.BOOLEAN,
+            description:
+              'True se o usuário pediu explicitamente um concurso especial (ex: Mega da Virada, Quina de São João, Lotofácil da Independência).',
+          },
+          novo_valor_cota: {
+            type: Type.NUMBER,
+            description: 'Novo valor unitário de cada cota em reais (usado em alterar_config_bolao).',
+          },
+          novo_pix: {
+            type: Type.STRING,
+            description: 'Nova chave Pix (usado em alterar_config_bolao).',
+          },
+          novo_titular: {
+            type: Type.STRING,
+            description: 'Novo nome do titular do Pix (usado em alterar_config_bolao).',
+          },
+          novo_concurso_numero: {
+            type: Type.STRING,
+            description: 'Número manual do concurso, caso informado (usado em alterar_config_bolao).',
+          },
+          novo_concurso_data: {
+            type: Type.STRING,
+            description: 'Data manual do sorteio (ex: "01 JAN 2027"), caso informada.',
+          },
+          novo_concurso_premio: {
+            type: Type.STRING,
+            description: 'Prêmio estimado manual (ex: "1.000.000.000,00 Bilhões"), caso informado.',
+          },
           novo_cabecalho: {
             type: Type.STRING,
             description:
-              'O texto completo e atualizado do cabeçalho da lista (usado em alterar_cabecalho), mantendo todas as linhas e emojis que não foram alterados.',
+              'Texto completo personalizado do cabeçalho, apenas quando o usuário enviar um texto livre fora dos campos estruturados.',
           },
         },
         required: ['acao'],
@@ -198,17 +415,6 @@ const schemaComandoNatural = {
 };
 
 // --- FUNÇÕES DE BANCO ---
-function obterCabecalhoAtual() {
-  const row = db.prepare('SELECT valor FROM config WHERE chave = ?').get('cabecalho');
-  return row ? row.valor : CABECALHO_PADRAO;
-}
-
-function salvarCabecalho(novoTexto) {
-  db.prepare(
-    'INSERT INTO config (chave, valor) VALUES (?, ?) ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor'
-  ).run('cabecalho', novoTexto.trim());
-}
-
 function transacaoJaExiste(idTransacao) {
   if (!idTransacao || idTransacao.trim() === '') return false;
   const row = db
@@ -234,7 +440,7 @@ function obterTodasCotas() {
 
 function gerarTextoListaOficial() {
   const cotas = obterTodasCotas();
-  const cabecalho = obterCabecalhoAtual() + '\n\n';
+  const cabecalho = construirCabecalhoDinamico() + '\n\n';
 
   if (cotas.length === 0) {
     return cabecalho + '_Nenhuma cota registrada ainda._';
@@ -295,12 +501,13 @@ async function chamarGeminiComRetry(contents, schema) {
 }
 
 async function analisarComprovanteComIA(bufferArquivo, mimeType, textoLegenda) {
+  const valorCota = getValorCotaAtual();
   const prompt = `
-Você é o assistente do bolão da Mega-Sena. Cada cota custa R$ ${VALOR_COTA.toFixed(2)}.
+Você é o assistente do bolão de loterias. Cada cota custa R$ ${valorCota.toFixed(2)}.
 Analise este comprovante e a mensagem enviada junto com ele: "${textoLegenda || 'Sem mensagem adicional'}".
 
 Regras:
-1. Calcule quantas cotas foram pagas: Math.floor(valor_total / ${VALOR_COTA}).
+1. Calcule quantas cotas foram pagas: Math.floor(valor_total / ${valorCota}).
 2. Distribua os nomes na lista 'beneficiarios' repetindo o nome conforme a quantidade de cotas de cada pessoa.
 3. Se a mensagem citar outras pessoas (ex: "1 pra mim e 2 pro Carlos" ou "1 pra ele e 1 pro Carlos"), atribua "mim"/"ele" ao pagador do comprovante e as demais ao "Carlos".
 4. Se não houver nomes na mensagem nem na descrição do Pix, coloque o nome do pagador do comprovante para todas as cotas.
@@ -323,13 +530,13 @@ Regras:
 }
 
 async function interpretarComandoNatural(textoMensagem, audio = null) {
-  const cabecalhoAtual = obterCabecalhoAtual();
+  const cabecalhoAtual = construirCabecalhoDinamico();
   const cotasAtuais = obterTodasCotas()
     .map((c, idx) => `${String(idx + 1).padStart(2, '0')} - ${c.nome}`)
     .join('\n');
 
   const prompt = `
-Você interpreta solicitações no grupo de administração do bolão da Mega-Sena.
+Você interpreta solicitações no grupo de administração do bolão de loterias.
 
 Cabeçalho atual da lista:
 """
@@ -345,17 +552,18 @@ ${
     : `Mensagem recebida: "${textoMensagem}"`
 }
 
-IMPORTANTE: Uma única mensagem pode conter MÚLTIPLAS ações (ex: "remova as cotas 03 e 05" = 2 ações "remover", uma para numero_cota=3 e outra para numero_cota=5; ou "remova a cota 03 e adicione uma cota para Mauro" = 1 "remover" + 1 "adicionar_dinheiro"). Retorne TODAS as ações identificadas no array "acoes", sempre usando os números da lista atual acima como referência.
+IMPORTANTE: Uma única mensagem pode conter MÚLTIPLAS ações (ex: "remova as cotas 03 e 05" = 2 ações "remover", uma para numero_cota=3 e outra para numero_cota=5; ou "muda pra Lotofácil e coloca a cota a 50 reais" = 1 "selecionar_loteria" + 1 "alterar_config_bolao"). Retorne TODAS as ações identificadas no array "acoes".
 
 Tipos de ação:
-- "adicionar_dinheiro": colocar/adicionar alguém que pagou em dinheiro ou sem comprovante (ex: "coloca 2 cotas pro Seu Antônio no dinheiro", "adiciona uma cota para Mauro").
-- "editar": trocar/alterar/corrigir o nome de uma cota (ex: "trocar cota 4 pelo nome Mauricio", "muda a última pra Carlos", "troca a cota da Maria para Ana"). Se citar posição relativa ("última", "penúltima") ou o nome antigo em vez do número, descubra o numero_cota exato olhando a lista atual acima.
-- "remover": apagar/excluir/tirar uma cota (ex: "apaga a cota 3", "remove a última", "tira o número 5").
-- "alterar_cabecalho": quando pedir para editar, mudar ou substituir qualquer parte do cabeçalho/texto padrão acima da lista (ex: mudar chave Pix, nome do titular, valor das cotas no texto, título ou enviar o novo texto completo do cabeçalho). Preencha "novo_cabecalho" com o texto COMPLETO resultante do cabeçalho (preservando linhas não mencionadas).
-- "resetar_cabecalho": quando pedir para voltar o cabeçalho/texto padrão ao original.
+- "selecionar_loteria": quando pedir para mudar a loteria do bolão (ex: "muda pra Lotofácil", "agora é Mega da Virada", "bolão do Dia de Sorte", "atualiza o concurso da Mega-Sena"). Defina "modalidade" e "eh_especial"=true se for concurso especial.
+- "alterar_config_bolao": quando pedir para mudar o valor da cota (ex: "cota agora é 68 reais", "muda o valor da aposta para 68"), mudar o Pix, o nome do titular, ou definir manualmente número/data/prêmio do concurso.
+- "alterar_cabecalho": apenas se o usuário enviar um texto livre/personalizado completo para substituir todo o cabeçalho.
+- "adicionar_dinheiro": colocar/adicionar alguém que pagou em dinheiro ou sem comprovante.
+- "editar": trocar/alterar/corrigir o nome de uma cota existente.
+- "remover": apagar/excluir/tirar uma cota existente.
 - "mostrar_lista": quando pedir para ver/enviar/atualizar a lista.
 - "limpar": apenas se pedir explicitamente para zerar/limpar/apagar toda a lista de participantes para um novo bolão/concurso.
-- "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar a lista/cabeçalho.
+- "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar o bolão.
 
 Formate nomes de participantes em Title Case.
 `;
@@ -365,12 +573,17 @@ Formate nomes de participantes em Title Case.
 
 function pareceComandoDeBolao(texto) {
   const gatilhos =
-    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular)\b/i;
+    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar)\b/i;
   return gatilhos.test(texto);
 }
 
 // --- BOT WHATSAPP ---
 async function iniciarBot() {
+  // Sincroniza dados iniciais do concurso ao iniciar (se ainda não houver no banco)
+  if (!getConfig('concurso_numero')) {
+    await sincronizarConcursoCaixa();
+  }
+
   const pastaAuth = path.join(PASTA_DADOS, 'auth_info_baileys');
   limparChavesAntigasBaileys(pastaAuth);
 
@@ -480,7 +693,6 @@ async function iniciarBot() {
       return;
     }
 
-    // Ordena remoções do maior índice para o menor para não deslocar posições antes de apagar
     const remocoes = validas
       .filter((a) => a.acao === 'remover')
       .sort((a, b) => (b.numero_cota || 0) - (a.numero_cota || 0));
@@ -503,23 +715,64 @@ async function iniciarBot() {
         continue;
       }
 
+      if (cmd.acao === 'selecionar_loteria') {
+        const res = await sincronizarConcursoCaixa(cmd.modalidade, Boolean(cmd.eh_especial));
+        if (res.sucesso) {
+          logsFeedback.push(
+            `🍀 Concurso atualizado: *${res.nomeTitulo} ${res.numero}* (${res.premio} | ${res.data})`
+          );
+        } else {
+          const modInfo = MODALIDADES_CAIXA[cmd.modalidade] || MODALIDADES_CAIXA.megasena;
+          const tituloFallback = cmd.eh_especial ? modInfo.especial : modInfo.nome;
+          setConfig('modalidade', cmd.modalidade || 'megasena');
+          setConfig('nome_exibicao', tituloFallback);
+          setConfig('cabecalho_custom', '');
+          logsFeedback.push(
+            `⚠️ Modalidade alterada para *${tituloFallback}*, mas a Caixa não respondeu agora (use valores manuais se precisar).`
+          );
+        }
+        exibirListaAoFinal = true;
+        continue;
+      }
+
+      if (cmd.acao === 'alterar_config_bolao') {
+        setConfig('cabecalho_custom', '');
+        if (cmd.novo_valor_cota && cmd.novo_valor_cota > 0) {
+          setConfig('valor_cota', cmd.novo_valor_cota);
+          logsFeedback.push(`💰 Valor da cota atualizado para *R$ ${formatarReais(cmd.novo_valor_cota)}*.`);
+        }
+        if (cmd.novo_pix) {
+          setConfig('pix', cmd.novo_pix.trim());
+          logsFeedback.push(`🔑 Pix atualizado para *${cmd.novo_pix.trim()}*.`);
+        }
+        if (cmd.novo_titular) {
+          setConfig('titular', cmd.novo_titular.trim().toUpperCase());
+          logsFeedback.push(`👤 Titular atualizado para *${cmd.novo_titular.trim().toUpperCase()}*.`);
+        }
+        if (cmd.novo_concurso_numero) {
+          setConfig('concurso_numero', String(cmd.novo_concurso_numero).trim());
+          logsFeedback.push(`🔢 Concurso atualizado para *${cmd.novo_concurso_numero}*.`);
+        }
+        if (cmd.novo_concurso_data) {
+          setConfig('concurso_data', cmd.novo_concurso_data.trim().toUpperCase());
+          logsFeedback.push(`📅 Data atualizada para *${cmd.novo_concurso_data.trim().toUpperCase()}*.`);
+        }
+        if (cmd.novo_concurso_premio) {
+          setConfig('concurso_premio', cmd.novo_concurso_premio.trim());
+          logsFeedback.push(`🏆 Prêmio atualizado para *${cmd.novo_concurso_premio.trim()}*.`);
+        }
+        exibirListaAoFinal = true;
+        continue;
+      }
+
       if (cmd.acao === 'alterar_cabecalho') {
         if (!cmd.novo_cabecalho || !cmd.novo_cabecalho.trim()) {
           logsFeedback.push('⚠️ Não entendi o novo texto do cabeçalho.');
           continue;
         }
-        salvarCabecalho(cmd.novo_cabecalho);
-        logsFeedback.push('📝 Cabeçalho da lista atualizado!');
+        setConfig('cabecalho_custom', cmd.novo_cabecalho);
+        logsFeedback.push('📝 Cabeçalho personalizado aplicado!');
         exibirListaAoFinal = true;
-        console.log('📝 Cabeçalho atualizado.');
-        continue;
-      }
-
-      if (cmd.acao === 'resetar_cabecalho') {
-        salvarCabecalho(CABECALHO_PADRAO);
-        logsFeedback.push('🔄 Cabeçalho restaurado para o texto padrão!');
-        exibirListaAoFinal = true;
-        console.log('🔄 Cabeçalho restaurado.');
         continue;
       }
 
@@ -560,7 +813,7 @@ async function iniciarBot() {
           continue;
         }
         const nomes = Array(qtd).fill(cmd.nome);
-        adicionarCotasNoBanco(nomes, qtd * VALOR_COTA, 'Dinheiro');
+        adicionarCotasNoBanco(nomes, qtd * getValorCotaAtual(), 'Dinheiro');
         logsFeedback.push(`💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${cmd.nome}*.`);
         exibirListaAoFinal = true;
         console.log(`💵 Adicionado em dinheiro: ${qtd}x ${cmd.nome}`);
@@ -607,18 +860,12 @@ async function iniciarBot() {
           msg.message.documentWithCaptionMessage?.message ||
           msg.message;
 
-        console.log(
-          `[MSG GRUPO] De: ${msg.key.participant || msg.key.remoteJid} | Chaves:`,
-          Object.keys(conteudoReal)
-        );
-
         // 1. INTERPRETAÇÃO DE CONVERSA NATURAL
         const textoMsg =
           conteudoReal.conversation ||
           conteudoReal.extendedTextMessage?.text ||
           '';
 
-        // ATALHO INSTANTÂNEO PARA VER A LISTA (SEM CHAMAR A IA)
         const textoLimpo = textoMsg.trim().toLowerCase();
         if (
           /^(manda\s+a\s+|envia\s+a\s+|mostra\s+a\s+|mostre\s+a\s+|ver\s+a\s+|atualiza\s+a\s+)?lista[\s?!.]*$/.test(
@@ -652,7 +899,7 @@ async function iniciarBot() {
               const buffer = await downloadMediaMessage(msgParaDownload, 'buffer', {});
               const respostaIA = await interpretarComandoNatural('', {
                 data: buffer.toString('base64'),
-                mimeType: audioMsg.mimetype.split(';')[0], // "audio/ogg; codecs=opus" -> "audio/ogg"
+                mimeType: audioMsg.mimetype.split(';')[0],
               });
               const listaAcoes = (respostaIA.acoes || []).map((a) => a.acao).join(', ');
               console.log(`🎤 Áudio: "${respostaIA.transcricao}" -> [${listaAcoes}]`);
@@ -728,7 +975,6 @@ async function iniciarBot() {
               resumoLoteAtual.erros++;
             } finally {
               comprovantesPendentes--;
-              // O intervalo entre chamadas à IA é controlado em chamarGeminiComRetry
               if (comprovantesPendentes === 0) {
                 agendarRespostaConsolidada(chatId, msg);
               }
