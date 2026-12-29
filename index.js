@@ -59,6 +59,7 @@ const MODELOS_ATIVOS = [
   'gemini-3.8-flash',
 ];
 
+const DURACAO_MAX_AUDIO_S = 60; // áudios maiores são ignorados (economiza cota)
 const INTERVALO_MIN_MS = 7000; // fica abaixo de 10 chamadas por minuto
 const bloqueadoAte = new Map(); // modelo -> horário em que pode ser usado de novo
 let ultimaChamada = 0;
@@ -141,6 +142,10 @@ const schemaComandoNatural = {
     numero_cota: {
       type: Type.INTEGER,
       description: 'Número da posição da cota na lista (usado em editar ou remover).',
+    },
+    transcricao: {
+      type: Type.STRING,
+      description: 'Transcrição do áudio, quando a mensagem for um áudio.',
     },
     nome: {
       type: Type.STRING,
@@ -274,7 +279,7 @@ Regras:
   );
 }
 
-async function interpretarComandoNatural(textoMensagem) {
+async function interpretarComandoNatural(textoMensagem, audio = null) {
   const cotasAtuais = obterTodasCotas()
     .map((c, idx) => `${String(idx + 1).padStart(2, '0')} - ${c.nome}`)
     .join('\n');
@@ -284,7 +289,11 @@ Você interpreta solicitações no grupo de administração do bolão da Mega-Se
 Lista atual de cotas:
 ${cotasAtuais || '(Lista vazia)'}
 
-Mensagem recebida: "${textoMensagem}"
+${
+  audio
+    ? 'A mensagem recebida é o ÁUDIO anexado, em português do Brasil. Transcreva em "transcricao" e interprete o pedido. Se não entender com clareza o nome ou o número, use "ignorar".'
+    : `Mensagem recebida: "${textoMensagem}"`
+}
 
 Identifique a ação solicitada:
 - "adicionar_dinheiro": quando pedir para colocar/adicionar alguém que pagou em dinheiro ou sem comprovante (ex: "coloca 2 cotas pro Seu Antônio no dinheiro", "adiciona o João").
@@ -297,7 +306,7 @@ Identifique a ação solicitada:
 Formate nomes em Title Case.
 `;
 
-  return chamarGeminiComRetry([prompt], schemaComandoNatural);
+  return chamarGeminiComRetry(audio ? [prompt, { inlineData: audio }] : [prompt], schemaComandoNatural);
 }
 
 function pareceComandoDeBolao(texto) {
@@ -406,6 +415,90 @@ async function iniciarBot() {
     }, 800);
   }
 
+  async function executarComando(comando, chatId, msg) {
+    if (comando.acao === 'ignorar') return;
+
+    if (comando.acao === 'mostrar_lista') {
+      await enviarResposta(chatId, gerarTextoListaOficial());
+      return;
+    }
+
+    if (comando.acao === 'adicionar_dinheiro') {
+      const qtd = Math.max(1, comando.quantidade || 1);
+      if (!comando.nome) {
+        await enviarResposta(
+          chatId,
+          '⚠️ Não identifiquei o nome da pessoa para adicionar.',
+          msg
+        );
+        return;
+      }
+      const nomes = Array(qtd).fill(comando.nome);
+      adicionarCotasNoBanco(nomes, qtd * VALOR_COTA, 'Dinheiro');
+      await enviarResposta(
+        chatId,
+        `💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${comando.nome}*.\n\n` +
+          gerarTextoListaOficial(),
+        msg
+      );
+      console.log(`💵 Adicionado em dinheiro: ${qtd}x ${comando.nome}`);
+      return;
+    }
+
+    if (comando.acao === 'editar') {
+      const cotas = obterTodasCotas();
+      const pos = comando.numero_cota;
+      if (!pos || pos < 1 || pos > cotas.length || !comando.nome) {
+        await enviarResposta(
+          chatId,
+          '⚠️ Não encontrei essa cota na lista para alterar.',
+          msg
+        );
+        return;
+      }
+      const cotaAlvo = cotas[pos - 1];
+      db.prepare('UPDATE cotas SET nome = ? WHERE id = ?').run(comando.nome, cotaAlvo.id);
+      await enviarResposta(
+        chatId,
+        `✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${comando.nome}*.\n\n` +
+          gerarTextoListaOficial(),
+        msg
+      );
+      console.log(`✏️ Cota ${pos} alterada para ${comando.nome}`);
+      return;
+    }
+
+    if (comando.acao === 'remover') {
+      const cotas = obterTodasCotas();
+      const pos = comando.numero_cota;
+      if (!pos || pos < 1 || pos > cotas.length) {
+        await enviarResposta(
+          chatId,
+          '⚠️ Não encontrei o número dessa cota para remover.',
+          msg
+        );
+        return;
+      }
+      const cotaAlvo = cotas[pos - 1];
+      db.prepare('DELETE FROM cotas WHERE id = ?').run(cotaAlvo.id);
+      await enviarResposta(
+        chatId,
+        `🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.\n\n` +
+          gerarTextoListaOficial(),
+        msg
+      );
+      console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
+      return;
+    }
+
+    if (comando.acao === 'limpar') {
+      db.exec("DELETE FROM cotas; DELETE FROM sqlite_sequence WHERE name='cotas';");
+      await enviarResposta(chatId, '🧹 Lista zerada para um novo concurso!', msg);
+      console.log('🧹 Lista zerada.');
+      return;
+    }
+  }
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
 
@@ -458,91 +551,44 @@ async function iniciarBot() {
               console.log(`Interpretando solicitação: "${textoMsg}"`);
               const comando = await interpretarComandoNatural(textoMsg);
 
-              if (comando.acao === 'ignorar') return;
-
-              if (comando.acao === 'mostrar_lista') {
-                await enviarResposta(chatId, gerarTextoListaOficial());
-                return;
-              }
-
-              if (comando.acao === 'adicionar_dinheiro') {
-                const qtd = Math.max(1, comando.quantidade || 1);
-                if (!comando.nome) {
-                  await enviarResposta(
-                    chatId,
-                    '⚠️ Não identifiquei o nome da pessoa para adicionar.',
-                    msg
-                  );
-                  return;
-                }
-                const nomes = Array(qtd).fill(comando.nome);
-                adicionarCotasNoBanco(nomes, qtd * VALOR_COTA, 'Dinheiro');
-                await enviarResposta(
-                  chatId,
-                  `💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${comando.nome}*.\n\n` +
-                    gerarTextoListaOficial(),
-                  msg
-                );
-                console.log(`💵 Adicionado em dinheiro: ${qtd}x ${comando.nome}`);
-                return;
-              }
-
-              if (comando.acao === 'editar') {
-                const cotas = obterTodasCotas();
-                const pos = comando.numero_cota;
-                if (!pos || pos < 1 || pos > cotas.length || !comando.nome) {
-                  await enviarResposta(
-                    chatId,
-                    '⚠️ Não encontrei essa cota na lista para alterar.',
-                    msg
-                  );
-                  return;
-                }
-                const cotaAlvo = cotas[pos - 1];
-                db.prepare('UPDATE cotas SET nome = ? WHERE id = ?').run(comando.nome, cotaAlvo.id);
-                await enviarResposta(
-                  chatId,
-                  `✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${comando.nome}*.\n\n` +
-                    gerarTextoListaOficial(),
-                  msg
-                );
-                console.log(`✏️ Cota ${pos} alterada para ${comando.nome}`);
-                return;
-              }
-
-              if (comando.acao === 'remover') {
-                const cotas = obterTodasCotas();
-                const pos = comando.numero_cota;
-                if (!pos || pos < 1 || pos > cotas.length) {
-                  await enviarResposta(
-                    chatId,
-                    '⚠️ Não encontrei o número dessa cota para remover.',
-                    msg
-                  );
-                  return;
-                }
-                const cotaAlvo = cotas[pos - 1];
-                db.prepare('DELETE FROM cotas WHERE id = ?').run(cotaAlvo.id);
-                await enviarResposta(
-                  chatId,
-                  `🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.\n\n` +
-                    gerarTextoListaOficial(),
-                  msg
-                );
-                console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
-                return;
-              }
-
-              if (comando.acao === 'limpar') {
-                db.exec("DELETE FROM cotas; DELETE FROM sqlite_sequence WHERE name='cotas';");
-                await enviarResposta(chatId, '🧹 Lista zerada para um novo concurso!', msg);
-                console.log('🧹 Lista zerada.');
-                return;
-              }
+              await executarComando(comando, chatId, msg);
             } catch (erroCmd) {
               console.error('Erro ao interpretar comando natural:', erroCmd);
             }
           });
+        }
+
+        // COMANDOS POR ÁUDIO
+        const audioMsg = conteudoReal.audioMessage;
+        if (audioMsg) {
+          if (audioMsg.seconds > DURACAO_MAX_AUDIO_S) continue;
+
+          filaProcessamento = filaProcessamento.then(async () => {
+            try {
+              const msgParaDownload = { ...msg, message: conteudoReal };
+              const buffer = await downloadMediaMessage(msgParaDownload, 'buffer', {});
+              const comando = await interpretarComandoNatural('', {
+                data: buffer.toString('base64'),
+                mimeType: audioMsg.mimetype.split(';')[0], // "audio/ogg; codecs=opus" -> "audio/ogg"
+              });
+              console.log(`🎤 Áudio: "${comando.transcricao}" -> ${comando.acao}`);
+
+              // apagar a lista inteira só por texto, para um erro de escuta não zerar o bolão
+              if (comando.acao === 'limpar') {
+                await enviarResposta(chatId, '⚠️ Para zerar a lista, peça por texto.', msg);
+                return;
+              }
+              await executarComando(comando, chatId, msg);
+            } catch (erroAudio) {
+              console.error('Erro ao processar áudio:', erroAudio);
+              await enviarResposta(
+                chatId,
+                '⚠️ Não consegui processar o áudio. Tente de novo ou escreva.',
+                msg
+              ).catch(console.error);
+            }
+          });
+          continue;
         }
 
         // 2. COMPROVANTES EM LOTE OU INDIVIDUAL (IMAGEM OU PDF)
