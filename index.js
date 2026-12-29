@@ -44,14 +44,14 @@ db.exec(`
 // Configurações padrão persistidas no SQLite
 const CONFIG_INICIAL = {
   modalidade: 'megasena',
-  nome_exibicao: '', // vazio = usa o nome automático da modalidade
+  nome_exibicao: '',
   valor_cota: '25',
   pix: '6799614-5924',
   titular: 'MAURO NUNES MOTA',
   concurso_numero: '',
   concurso_data: '',
   concurso_premio: '',
-  cabecalho_custom: '', // se preenchido manualmente, sobrescreve o modelo automático
+  cabecalho_custom: '',
 };
 
 const stmtInitConfig = db.prepare('INSERT OR IGNORE INTO config (chave, valor) VALUES (?, ?)');
@@ -90,7 +90,6 @@ const MODALIDADES_CAIXA = {
 const MESES_PT = ['JAN', 'FEV', 'MAR', 'ABR', 'MAI', 'JUN', 'JUL', 'AGO', 'SET', 'OUT', 'NOV', 'DEZ'];
 
 function formatarDataCurtaCaixa(dataStr) {
-  // Converte "31/12/2026" -> "31 DEZ 2026"
   if (!dataStr) return '';
   const partes = dataStr.split('/');
   if (partes.length !== 3) return dataStr.toUpperCase();
@@ -121,9 +120,9 @@ async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspeci
   const infoMod = MODALIDADES_CAIXA[modKey] || MODALIDADES_CAIXA.megasena;
   setConfig('modalidade', modKey);
 
-  // Endpoints: oficial da Caixa primeiro, espelho público como reserva
   const urls = [
     `https://servicebus2.caixa.gov.br/portaldeloterias/api/${infoMod.slug}`,
+    `https://api.guidi.dev.br/loteria/${infoMod.slug}/ultimo`,
     `https://loteriascaixa-api.herokuapp.com/api/${infoMod.slug}/latest`,
   ];
 
@@ -132,14 +131,21 @@ async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspeci
     try {
       const resp = await fetch(url, {
         headers: {
-          Accept: 'application/json',
-          'User-Agent': 'Mozilla/5.0',
+          Accept: 'application/json, text/plain, */*',
+          Origin: 'https://loterias.caixa.gov.br',
+          Referer: 'https://loterias.caixa.gov.br/',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         },
         signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) continue;
-      dados = await resp.json();
-      if (dados && (dados.numeroConcursoProximo || dados.numero || dados.concurso)) break;
+      const json = await resp.json();
+      const item = Array.isArray(json) ? json[0] : json;
+      if (item && (item.numeroConcursoProximo || item.numero || item.concurso)) {
+        dados = item;
+        break;
+      }
     } catch {
       // tenta o próximo endpoint
     }
@@ -149,7 +155,6 @@ async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspeci
     return { sucesso: false, modalidade: infoMod.nome };
   }
 
-  // Normaliza campos entre API oficial da Caixa e API espelho
   const numProximo =
     dados.numeroConcursoProximo ||
     (dados.numero ? Number(dados.numero) + 1 : '') ||
@@ -176,7 +181,7 @@ async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspeci
   if (numProximo) setConfig('concurso_numero', String(numProximo));
   if (dataFormatada) setConfig('concurso_data', dataFormatada);
   if (premioFormatado) setConfig('concurso_premio', premioFormatado);
-  setConfig('cabecalho_custom', ''); // usa o cabeçalho dinâmico atualizado
+  setConfig('cabecalho_custom', '');
 
   return {
     sucesso: true,
@@ -391,15 +396,18 @@ const schemaComandoNatural = {
           },
           novo_concurso_numero: {
             type: Type.STRING,
-            description: 'Número manual do concurso, caso informado (usado em alterar_config_bolao).',
+            description:
+              'Apenas se o usuário ditar explicitamente um número específico (ex: "coloca concurso 3000"). NUNCA invente ou estime.',
           },
           novo_concurso_data: {
             type: Type.STRING,
-            description: 'Data manual do sorteio (ex: "01 JAN 2027"), caso informada.',
+            description:
+              'Apenas se o usuário ditar explicitamente uma data específica. NUNCA invente ou estime.',
           },
           novo_concurso_premio: {
             type: Type.STRING,
-            description: 'Prêmio estimado manual (ex: "1.000.000.000,00 Bilhões"), caso informado.',
+            description:
+              'Apenas se o usuário ditar explicitamente um valor de prêmio. NUNCA invente ou estime.',
           },
           novo_cabecalho: {
             type: Type.STRING,
@@ -555,8 +563,8 @@ ${
 IMPORTANTE: Uma única mensagem pode conter MÚLTIPLAS ações (ex: "remova as cotas 03 e 05" = 2 ações "remover", uma para numero_cota=3 e outra para numero_cota=5; ou "muda pra Lotofácil e coloca a cota a 50 reais" = 1 "selecionar_loteria" + 1 "alterar_config_bolao"). Retorne TODAS as ações identificadas no array "acoes".
 
 Tipos de ação:
-- "selecionar_loteria": quando pedir para mudar a loteria do bolão (ex: "muda pra Lotofácil", "agora é Mega da Virada", "bolão do Dia de Sorte", "atualiza o concurso da Mega-Sena"). Defina "modalidade" e "eh_especial"=true se for concurso especial.
-- "alterar_config_bolao": quando pedir para mudar o valor da cota (ex: "cota agora é 68 reais", "muda o valor da aposta para 68"), mudar o Pix, o nome do titular, ou definir manualmente número/data/prêmio do concurso.
+- "selecionar_loteria": SEMPRE que pedir o concurso atual, prêmio acumulado, data do próximo sorteio, consultar a API ou mudar a modalidade (ex: "adicione o concurso atual da mega", "veja na api", "muda pra Lotofácil", "agora é Mega da Virada"). NUNCA invente número, data ou prêmio — use selecionar_loteria para buscar os dados reais. Defina "modalidade" e "eh_especial"=true se for concurso especial.
+- "alterar_config_bolao": quando pedir para mudar o valor da cota (ex: "cota agora é 68 reais", "muda o valor da aposta para 68"), mudar o Pix, o nome do titular, ou definir manualmente número/data/prêmio SOMENTE quando o usuário fornecer explicitamente os valores.
 - "alterar_cabecalho": apenas se o usuário enviar um texto livre/personalizado completo para substituir todo o cabeçalho.
 - "adicionar_dinheiro": colocar/adicionar alguém que pagou em dinheiro ou sem comprovante.
 - "editar": trocar/alterar/corrigir o nome de uma cota existente.
@@ -573,13 +581,12 @@ Formate nomes de participantes em Title Case.
 
 function pareceComandoDeBolao(texto) {
   const gatilhos =
-    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar)\b/i;
+    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar|api|acumulado)\b/i;
   return gatilhos.test(texto);
 }
 
 // --- BOT WHATSAPP ---
 async function iniciarBot() {
-  // Sincroniza dados iniciais do concurso ao iniciar (se ainda não houver no banco)
   if (!getConfig('concurso_numero')) {
     await sincronizarConcursoCaixa();
   }
