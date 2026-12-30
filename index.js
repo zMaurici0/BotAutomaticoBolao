@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import makeWASocket, {
   useMultiFileAuthState,
   downloadMediaMessage,
   DisconnectReason,
+  generateMessageIDV2,
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
 import pino from 'pino';
@@ -40,12 +42,28 @@ db.exec(`
     chave TEXT PRIMARY KEY,
     valor TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS historico (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lista TEXT NOT NULL,
+    estado TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mensagens_processadas (
+    id TEXT PRIMARY KEY,
+    criado_em INTEGER NOT NULL
+  );
 `);
 
 // --- COTAS PENDENTES E LISTA DE TESTES ---
-// Coluna nova, adicionada sem apagar os dados atuais
-if (!db.prepare('PRAGMA table_info(cotas)').all().some((c) => c.name === 'pendente')) {
-  db.exec('ALTER TABLE cotas ADD COLUMN pendente INTEGER NOT NULL DEFAULT 0');
+// Colunas novas, adicionadas sem apagar os dados atuais
+for (const tabela of ['cotas', 'cotas_teste']) {
+  const colunas = db.prepare(`PRAGMA table_info(${tabela})`).all().map((c) => c.name);
+  if (colunas.length === 0) continue;
+  if (!colunas.includes('pendente')) {
+    db.exec(`ALTER TABLE ${tabela} ADD COLUMN pendente INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!colunas.includes('hash_arquivo')) {
+    db.exec(`ALTER TABLE ${tabela} ADD COLUMN hash_arquivo TEXT`);
+  }
 }
 
 const MARCA_PENDENTE = '🔴';
@@ -61,7 +79,11 @@ const normalizar = (nome) =>
   nome.normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
 
 function fecharTeste() {
-  db.exec('DROP TABLE IF EXISTS cotas_teste; DROP TABLE IF EXISTS config_teste;');
+  db.exec(`
+    DROP TABLE IF EXISTS cotas_teste;
+    DROP TABLE IF EXISTS config_teste;
+    DELETE FROM historico WHERE lista = 'teste';
+  `);
 }
 
 // A lista de testes começa como cópia da principal (cotas e cabeçalho)
@@ -75,10 +97,11 @@ function abrirTeste() {
       metodo TEXT NOT NULL,
       id_transacao TEXT,
       criado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
-      pendente INTEGER NOT NULL DEFAULT 0
+      pendente INTEGER NOT NULL DEFAULT 0,
+      hash_arquivo TEXT
     );
-    INSERT INTO cotas_teste (nome, valor_pago, metodo, id_transacao, criado_em, pendente)
-      SELECT nome, valor_pago, metodo, id_transacao, criado_em, pendente FROM cotas ORDER BY id;
+    INSERT INTO cotas_teste (nome, valor_pago, metodo, id_transacao, criado_em, pendente, hash_arquivo)
+      SELECT nome, valor_pago, metodo, id_transacao, criado_em, pendente, hash_arquivo FROM cotas ORDER BY id;
     CREATE TABLE config_teste (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
     INSERT INTO config_teste SELECT chave, valor FROM config;
   `);
@@ -113,6 +136,82 @@ function setConfig(chave, valor) {
   ).run(chave, String(valor));
 }
 
+// --- BACKUP DO BANCO ---
+const PASTA_BACKUP = path.join(PASTA_DADOS, 'backups');
+const MAX_BACKUPS = 30;
+
+function fazerBackup() {
+  try {
+    fs.mkdirSync(PASTA_BACKUP, { recursive: true });
+    const carimbo = new Date().toISOString().replace(/[:.]/g, '-');
+    const destino = path.join(PASTA_BACKUP, `bolao-${carimbo}.db`);
+    if (!fs.existsSync(destino)) db.prepare('VACUUM INTO ?').run(destino);
+    const antigos = fs.readdirSync(PASTA_BACKUP).filter((f) => f.endsWith('.db')).sort();
+    for (const f of antigos.slice(0, -MAX_BACKUPS)) fs.unlinkSync(path.join(PASTA_BACKUP, f));
+  } catch (err) {
+    console.error('Erro ao fazer backup do banco:', err);
+  }
+}
+
+// --- DESFAZER ---
+const MAX_HISTORICO = 20;
+const listaAtual = () => (emTeste() ? 'teste' : 'principal');
+
+function capturarEstado() {
+  return JSON.stringify({
+    cotas: db.prepare(`SELECT * FROM ${tab('cotas')} ORDER BY id`).all(),
+    config: db.prepare(`SELECT chave, valor FROM ${tab('config')} ORDER BY chave`).all(),
+  });
+}
+
+function salvarHistorico(estado) {
+  const lista = listaAtual();
+  db.prepare('INSERT INTO historico (lista, estado) VALUES (?, ?)').run(lista, estado);
+  db.prepare(
+    `DELETE FROM historico WHERE lista = ? AND id NOT IN
+       (SELECT id FROM historico WHERE lista = ? ORDER BY id DESC LIMIT ${MAX_HISTORICO})`
+  ).run(lista, lista);
+}
+
+function desfazerUltimaAlteracao() {
+  const item = db
+    .prepare('SELECT id, estado FROM historico WHERE lista = ? ORDER BY id DESC LIMIT 1')
+    .get(listaAtual());
+  if (!item) return false;
+
+  fazerBackup();
+  const { cotas, config } = JSON.parse(item.estado);
+  db.exec('BEGIN');
+  try {
+    db.exec(`DELETE FROM ${tab('cotas')}; DELETE FROM ${tab('config')};`);
+    for (const cota of cotas) {
+      const colunas = Object.keys(cota);
+      db.prepare(
+        `INSERT INTO ${tab('cotas')} (${colunas.join(', ')}) VALUES (${colunas.map(() => '?').join(', ')})`
+      ).run(...Object.values(cota));
+    }
+    for (const { chave, valor } of config) setConfig(chave, valor);
+    db.prepare('DELETE FROM historico WHERE id = ?').run(item.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return true;
+}
+
+// --- MENSAGENS JÁ TRATADAS (persistido para sobreviver a reinícios) ---
+db.prepare('DELETE FROM mensagens_processadas WHERE criado_em < ?').run(Date.now() - 30 * 86_400_000);
+
+// Retorna false se a mensagem já tinha sido registrada
+function registrarMensagem(id) {
+  return (
+    db
+      .prepare('INSERT OR IGNORE INTO mensagens_processadas (id, criado_em) VALUES (?, ?)')
+      .run(id, Date.now()).changes > 0
+  );
+}
+
 function getValorCotaAtual() {
   const val = parseFloat(getConfig('valor_cota'));
   return Number.isFinite(val) && val > 0 ? val : 25.0;
@@ -145,13 +244,32 @@ function formatarDataCurtaCaixa(dataStr) {
 function formatarPremioCaixa(valorNum) {
   const num = Number(valorNum);
   if (!Number.isFinite(num) || num <= 0) return '';
-  const formatado = num.toLocaleString('pt-BR', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  if (num >= 1_000_000_000) return `${formatado} Bilhões`;
-  if (num >= 1_000_000) return `${formatado} Milhões`;
-  return `R$ ${formatado}`;
+  if (num >= 1_000_000_000) {
+    const bi = num / 1_000_000_000;
+    return `${formatarReais(bi)} ${bi < 2 ? 'Bilhão' : 'Bilhões'}`;
+  }
+  if (num >= 1_000_000) {
+    const mi = num / 1_000_000;
+    return `${formatarReais(mi)} ${mi < 2 ? 'Milhão' : 'Milhões'}`;
+  }
+  return `R$ ${formatarReais(num)}`;
+}
+
+// Corrige prêmios gravados antes sem a divisão (ex: "130.000.000,00 Milhões")
+function corrigirPremioSalvo() {
+  const salvo = getConfig('concurso_premio');
+  const achado = salvo.match(/^([\d.]+,\d{2}) (Milhões|Bilhões)$/);
+  if (!achado) return;
+  const numero = Number(achado[1].replace(/\./g, '').replace(',', '.'));
+  if (numero >= 1_000_000) setConfig('concurso_premio', formatarPremioCaixa(numero));
+}
+
+// Ao mudar de loteria, os dados do concurso anterior não valem mais
+function trocarModalidade(modKey) {
+  if (getConfig('modalidade') !== modKey) {
+    for (const chave of ['concurso_numero', 'concurso_data', 'concurso_premio']) setConfig(chave, '');
+  }
+  setConfig('modalidade', modKey);
 }
 
 async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspecial = false) {
@@ -161,8 +279,6 @@ async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspeci
       : getConfig('modalidade') || 'megasena';
 
   const infoMod = MODALIDADES_CAIXA[modKey] || MODALIDADES_CAIXA.megasena;
-  setConfig('modalidade', modKey);
-
   const urls = [
     `https://servicebus2.caixa.gov.br/portaldeloterias/api/${infoMod.slug}`,
     `https://api.guidi.dev.br/loteria/${infoMod.slug}/ultimo`,
@@ -220,6 +336,7 @@ async function sincronizarConcursoCaixa(modalidadeInput = null, forcarNomeEspeci
   const dataFormatada = formatarDataCurtaCaixa(dataProximo);
   const premioFormatado = formatarPremioCaixa(valorEstimado);
 
+  trocarModalidade(modKey);
   setConfig('nome_exibicao', nomeTitulo);
   if (numProximo) setConfig('concurso_numero', String(numProximo));
   if (dataFormatada) setConfig('concurso_data', dataFormatada);
@@ -279,21 +396,27 @@ function construirCabecalhoDinamico() {
   return linhas.join('\n');
 }
 
-const mensagensBot = new Set();
+let sockAtual = null;
 let filaProcessamento = Promise.resolve();
 
 // --- CONTROLE DE LOTE (EVITA SPAM QUANDO VÁRIOS COMPROVANTES CHEGAM JUNTOS) ---
 let comprovantesPendentes = 0;
 let timerEnvioLote = null;
-let resumoLoteAtual = {
+const novoResumo = () => ({
   processados: 0,
   valorTotal: 0,
   duplicados: 0,
   ignorados: 0,
   erros: 0,
+  avisos: [],
+  temHistorico: false,
+});
+let resumoLoteAtual = novoResumo();
+let resumoLoteTeste = novoResumo();
+// Depois de um comando, o próximo comprovante abre um novo ponto para "desfazer"
+const reiniciarPontoDoLote = () => {
+  (emTeste() ? resumoLoteTeste : resumoLoteAtual).temHistorico = false;
 };
-
-let resumoLoteTeste = { processados: 0, valorTotal: 0, duplicados: 0, ignorados: 0, erros: 0 };
 
 // Flash-Lite primeiro (cota diária bem maior); Flash só como reserva
 const MODELOS_ATIVOS = [
@@ -356,6 +479,15 @@ const schemaComprovante = {
     id_transacao: {
       type: Type.STRING,
       description: 'ID da transação / EndToEndId do Pix, se visível.',
+    },
+    nome_recebedor: {
+      type: Type.STRING,
+      description:
+        'Nome de quem RECEBEU o pagamento (destino/favorecido), exatamente como está no comprovante. Vazio se não aparecer.',
+    },
+    chave_pix_recebedor: {
+      type: Type.STRING,
+      description: 'Chave Pix de destino, se visível no comprovante. Vazio se não aparecer.',
     },
     beneficiarios: {
       type: Type.ARRAY,
@@ -480,24 +612,86 @@ function transacaoJaExiste(idTransacao) {
   return Boolean(row);
 }
 
-function adicionarCotasNoBanco(nomes, valorTotal, metodo, idTransacao = null) {
+function arquivoJaRegistrado(hash) {
+  return Boolean(db.prepare(`SELECT id FROM ${tab('cotas')} WHERE hash_arquivo = ? LIMIT 1`).get(hash));
+}
+
+const palavrasDoNome = (nome) =>
+  normalizar(nome || '')
+    .split(/[^a-z0-9]+/)
+    .filter((p) => p && !['de', 'da', 'do', 'das', 'dos', 'e'].includes(p));
+
+// "João" e "João da Silva": mesmo primeiro nome e o nome curto está contido no longo
+function nomesCompativeis(a, b) {
+  const [curto, longo] = [palavrasDoNome(a), palavrasDoNome(b)].sort((x, y) => x.length - y.length);
+  return curto.length > 0 && curto[0] === longo[0] && curto.every((p) => longo.includes(p));
+}
+
+// Nome igual tem prioridade; nome parcial só vale se apontar para uma única pessoa
+function pendentesDoNome(cotas, nome) {
+  const pendentes = cotas.filter((c) => c.pendente);
+  const exatas = pendentes.filter((c) => normalizar(c.nome) === normalizar(nome));
+  if (exatas.length > 0) return exatas;
+  const parciais = pendentes.filter((c) => nomesCompativeis(c.nome, nome));
+  return new Set(parciais.map((c) => normalizar(c.nome))).size === 1 ? parciais : [];
+}
+
+// O comprovante precisa ter como destino o titular ou a chave Pix do bolão
+function destinatarioConfere(nomeRecebedor, chaveRecebedor) {
+  const titular = palavrasDoNome(getConfig('titular'));
+  const recebedor = palavrasDoNome(nomeRecebedor);
+  if (
+    titular.length > 1 &&
+    recebedor.length > 1 &&
+    recebedor[0] === titular[0] &&
+    recebedor.at(-1) === titular.at(-1)
+  ) {
+    return true;
+  }
+
+  const pix = normalizar(getConfig('pix'));
+  const chave = normalizar(chaveRecebedor || '');
+  if (!pix || !chave) return false;
+  if (/[a-z@]/.test(pix)) return chave === pix;
+  // telefone/CPF: compara só os dígitos (o comprovante pode trazer +55 na frente)
+  const digitos = (s) => s.replace(/\D/g, '');
+  return digitos(pix).length >= 10 && digitos(chave).endsWith(digitos(pix));
+}
+
+// A quantidade de cotas vem do valor pago, não da IA
+function ajustarBeneficiarios(resultado) {
+  const valorCota = getValorCotaAtual();
+  const qtd = Math.floor((Number(resultado.valor_total) + 0.001) / valorCota) || 0;
+  const citados = (resultado.beneficiarios || []).map((n) => n.trim()).filter(Boolean);
+  const padrao = (resultado.pagador_comprovante || '').trim() || citados[0];
+  const nomes = Array.from({ length: qtd }, (_, i) => citados[i] || padrao).filter(Boolean);
+  const sobra = Number(resultado.valor_total) - qtd * valorCota;
+  return { nomes, citados, sobra };
+}
+
+// Retorna os nomes das pendências quitadas
+function adicionarCotasNoBanco(nomes, valorTotal, metodo, idTransacao = null, hashArquivo = null) {
   const insert = db.prepare(
-    `INSERT INTO ${tab('cotas')} (nome, valor_pago, metodo, id_transacao) VALUES (?, ?, ?, ?)`
+    `INSERT INTO ${tab('cotas')} (nome, valor_pago, metodo, id_transacao, hash_arquivo) VALUES (?, ?, ?, ?, ?)`
   );
   const quitar = db.prepare(
-    `UPDATE ${tab('cotas')} SET pendente = 0, valor_pago = ?, metodo = ?, id_transacao = ? WHERE id = ?`
+    `UPDATE ${tab('cotas')} SET pendente = 0, valor_pago = ?, metodo = ?, id_transacao = ?, hash_arquivo = ? WHERE id = ?`
   );
   const valorPorCota = valorTotal / nomes.length;
+  const transacao = idTransacao?.trim() || null;
+  const quitadas = [];
 
   for (const nome of nomes) {
-    const transacao = idTransacao ? idTransacao.trim() : null;
-    // quem paga e já está pendente (mesmo nome) quita a pendência em vez de duplicar
-    const pendente = obterTodasCotas().find(
-      (c) => c.pendente && normalizar(c.nome) === normalizar(nome)
-    );
-    if (pendente) quitar.run(valorPorCota, metodo, transacao, pendente.id);
-    else insert.run(nome.trim(), valorPorCota, metodo, transacao);
+    // quem paga e já está pendente quita a pendência em vez de duplicar
+    const [pendente] = pendentesDoNome(obterTodasCotas(), nome);
+    if (pendente) {
+      quitar.run(valorPorCota, metodo, transacao, hashArquivo, pendente.id);
+      quitadas.push(pendente.nome);
+    } else {
+      insert.run(nome.trim(), valorPorCota, metodo, transacao, hashArquivo);
+    }
   }
+  return quitadas;
 }
 
 function obterTodasCotas() {
@@ -681,7 +875,32 @@ function arquivarSessao(pastaAuth) {
   else fs.renameSync(pastaAuth, antiga);
 }
 
+// Usa sempre a conexão mais recente; o ID é registrado antes para o bot não ler a própria resposta
+async function enviarResposta(chatId, texto, msgOriginal = null) {
+  const messageId = generateMessageIDV2(sockAtual.user?.id);
+  registrarMensagem(messageId);
+  await sockAtual.sendMessage(
+    chatId,
+    { text: texto },
+    { messageId, ...(msgOriginal ? { quoted: msgOriginal } : {}) }
+  );
+}
+
+// ---------- 9. envio do resumo não derruba o bot ----------
+async function enviarComTentativas(chatId, texto, msgOriginal = null) {
+  for (let tentativa = 1; tentativa <= 5; tentativa++) {
+    try {
+      await enviarResposta(chatId, texto, msgOriginal);
+      return;
+    } catch (err) {
+      console.error(`Erro ao enviar resposta (tentativa ${tentativa}):`, err.message);
+      await dormir(tentativa * 3000);
+    }
+  }
+}
+
 async function iniciarBot() {
+  corrigirPremioSalvo();
   if (!getConfig('concurso_numero')) {
     await sincronizarConcursoCaixa();
   }
@@ -699,6 +918,7 @@ async function iniciarBot() {
     shouldSyncHistoryMessage: () => false,
   });
 
+  sockAtual = sock;
   sock.ev.on('creds.update', saveCreds);
 
   let codigoGerado = false;
@@ -747,36 +967,28 @@ async function iniciarBot() {
     }
   });
 
-  async function enviarResposta(chatId, texto, msgOriginal = null) {
-    const sentMsg = await sock.sendMessage(
-      chatId,
-      { text: texto },
-      msgOriginal ? { quoted: msgOriginal } : {}
-    );
-    if (sentMsg?.key?.id) {
-      mensagensBot.add(sentMsg.key.id);
-    }
-  }
-
   function agendarRespostaConsolidada(chatId, msgReferencia) {
     if (timerEnvioLote) {
       clearTimeout(timerEnvioLote);
     }
 
-    timerEnvioLote = setTimeout(async () => {
+    timerEnvioLote = setTimeout(() => enviarResumos().catch(console.error), 800);
+
+    async function enviarResumos() {
       if (comprovantesPendentes > 0) return;
 
       for (const teste of [false, true]) {
-        const { processados, valorTotal, duplicados, ignorados, erros } = teste ? resumoLoteTeste : resumoLoteAtual;
-        const zerado = { processados: 0, valorTotal: 0, duplicados: 0, ignorados: 0, erros: 0 };
-        if (teste) resumoLoteTeste = zerado;
-        else resumoLoteAtual = zerado;
+        const { processados, valorTotal, duplicados, ignorados, erros, avisos } = teste
+          ? resumoLoteTeste
+          : resumoLoteAtual;
+        if (teste) resumoLoteTeste = novoResumo();
+        else resumoLoteAtual = novoResumo();
 
-        if (processados === 0 && duplicados === 0 && erros === 0) continue;
+        if (processados + duplicados + ignorados + erros + avisos.length === 0) continue;
         if (teste && !testeAberto()) continue;
 
         let cabecalhoResumo = '';
-        if (processados === 1 && duplicados === 0 && erros === 0) {
+        if (processados === 1 && duplicados + ignorados + erros + avisos.length === 0) {
           cabecalhoResumo = `✅ Comprovante de *R$ ${valorTotal.toFixed(2)}* registrado!`;
         } else {
           const linhasStatus = [];
@@ -794,17 +1006,18 @@ async function iniciarBot() {
           if (erros > 0) {
             linhasStatus.push(`❌ *${erros}* erro(s) de leitura`);
           }
-          cabecalhoResumo = linhasStatus.join('\n');
+          cabecalhoResumo = [...linhasStatus, ...avisos].join('\n');
         }
 
         const lista = contextoTeste.run(teste, gerarTextoListaOficial);
-        await enviarResposta(
+        // sem cota nova não há por que reenviar a lista
+        await enviarComTentativas(
           chatId,
-          `${cabecalhoResumo}\n\n${lista}`,
+          processados > 0 ? `${cabecalhoResumo}\n\n${lista}` : cabecalhoResumo,
           processados === 1 ? msgReferencia : null
         );
       }
-    }, 800);
+    }
   }
 
   async function executarAcoes(acoes, chatId, msg, veioDeAudio = false) {
@@ -818,16 +1031,27 @@ async function iniciarBot() {
       return;
     }
 
-    const remocoes = validas
-      .filter((a) => a.acao === 'remover')
-      .sort((a, b) => (b.numero_cota || 0) - (a.numero_cota || 0));
-    const outras = validas.filter((a) => a.acao !== 'remover');
-    const filaOrdenada = [...remocoes, ...outras];
+    // Os números pedidos se referem à lista como estava ANTES desta mensagem
+    let listaOriginal = obterTodasCotas();
+    const cotaNaPosicao = (pos) => {
+      if (!pos || pos < 1) return null;
+      const atuais = obterTodasCotas();
+      const original = listaOriginal[pos - 1];
+      // posição que não existia antes: cota adicionada nesta mesma mensagem
+      if (!original) return atuais[pos - 1] ?? null;
+      return atuais.find((c) => c.id === original.id) ?? null;
+    };
+
+    const somenteLeitura = ['mostrar_lista', 'mostrar_pendentes'];
+    const vaiAlterar = validas.some((a) => !somenteLeitura.includes(a.acao));
+    const estadoAntes = vaiAlterar ? capturarEstado() : null;
+    if (vaiAlterar) fazerBackup();
 
     const logsFeedback = [];
     let exibirListaAoFinal = false;
 
-    for (const cmd of filaOrdenada) {
+    try {
+    for (const cmd of validas) {
       if (cmd.acao === 'mostrar_lista') {
         exibirListaAoFinal = true;
         continue;
@@ -856,8 +1080,10 @@ async function iniciarBot() {
       if (cmd.acao === 'marcar_pago') {
         const cotas = obterTodasCotas();
         let alvos = cmd.numero_cota
-          ? [cotas[cmd.numero_cota - 1]].filter((c) => c?.pendente)
-          : cotas.filter((c) => c.pendente && cmd.nome && normalizar(c.nome) === normalizar(cmd.nome));
+          ? [cotaNaPosicao(cmd.numero_cota)].filter((c) => c?.pendente)
+          : cmd.nome
+            ? pendentesDoNome(cotas, cmd.nome)
+            : [];
         // sem quantidade informada, quita todas as pendentes daquele nome
         if (cmd.quantidade) alvos = alvos.slice(0, cmd.quantidade);
         if (alvos.length === 0) {
@@ -889,6 +1115,7 @@ async function iniciarBot() {
         db.exec(`DELETE FROM ${tab('cotas')}; DELETE FROM sqlite_sequence WHERE name='${tab('cotas')}';`);
         logsFeedback.push('🧹 Lista zerada para um novo concurso!');
         console.log('🧹 Lista zerada.');
+        listaOriginal = [];
         continue;
       }
 
@@ -901,7 +1128,7 @@ async function iniciarBot() {
         } else {
           const modInfo = MODALIDADES_CAIXA[cmd.modalidade] || MODALIDADES_CAIXA.megasena;
           const tituloFallback = cmd.eh_especial ? modInfo.especial : modInfo.nome;
-          setConfig('modalidade', cmd.modalidade || 'megasena');
+          trocarModalidade(cmd.modalidade || 'megasena');
           setConfig('nome_exibicao', tituloFallback);
           setConfig('cabecalho_custom', '');
           logsFeedback.push(
@@ -954,13 +1181,12 @@ async function iniciarBot() {
       }
 
       if (cmd.acao === 'remover') {
-        const cotas = obterTodasCotas();
         const pos = cmd.numero_cota;
-        if (!pos || pos < 1 || pos > cotas.length) {
+        const cotaAlvo = cotaNaPosicao(pos);
+        if (!cotaAlvo) {
           logsFeedback.push(`⚠️ Não encontrei a cota *${pos ?? '?'}* para remover.`);
           continue;
         }
-        const cotaAlvo = cotas[pos - 1];
         db.prepare(`DELETE FROM ${tab('cotas')} WHERE id = ?`).run(cotaAlvo.id);
         logsFeedback.push(`🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.`);
         exibirListaAoFinal = true;
@@ -969,13 +1195,12 @@ async function iniciarBot() {
       }
 
       if (cmd.acao === 'editar') {
-        const cotas = obterTodasCotas();
         const pos = cmd.numero_cota;
-        if (!pos || pos < 1 || pos > cotas.length || !cmd.nome) {
+        const cotaAlvo = cotaNaPosicao(pos);
+        if (!cotaAlvo || !cmd.nome) {
           logsFeedback.push(`⚠️ Não encontrei a cota *${pos ?? '?'}* para alterar.`);
           continue;
         }
-        const cotaAlvo = cotas[pos - 1];
         db.prepare(`UPDATE ${tab('cotas')} SET nome = ? WHERE id = ?`).run(cmd.nome, cotaAlvo.id);
         logsFeedback.push(`✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${cmd.nome}*.`);
         exibirListaAoFinal = true;
@@ -995,6 +1220,14 @@ async function iniciarBot() {
         exibirListaAoFinal = true;
         console.log(`💵 Adicionado em dinheiro: ${qtd}x ${cmd.nome}`);
         continue;
+      }
+    }
+
+    } finally {
+      // registra mesmo se uma ação falhar no meio, para poder desfazer
+      if (vaiAlterar && capturarEstado() !== estadoAntes) {
+        salvarHistorico(estadoAntes);
+        reiniciarPontoDoLote();
       }
     }
 
@@ -1028,6 +1261,23 @@ async function iniciarBot() {
     return false;
   }
 
+  async function tratarDesfazer(texto, chatId, msg) {
+    const t = (texto || '').trim().toLowerCase().replace(/[.!,]+$/, '');
+    const pedido =
+      /^(desfazer|desfaz|desfaça)(\s+isso)?(\s+(a\s+)?(última|ultima)(\s+(ação|acao|alteração|alteracao))?)?(\s+(na|da)\s+lista\s+de\s+testes?)?$/;
+    if (!pedido.test(t)) return false;
+
+    await naLista(t, chatId, msg, async () => {
+      if (!desfazerUltimaAlteracao()) {
+        await enviarResposta(chatId, '⚠️ Não há nada para desfazer.', msg);
+        return;
+      }
+      reiniciarPontoDoLote();
+      await enviarResposta(chatId, `↩️ Última alteração desfeita.\n\n${gerarTextoListaOficial()}`, msg);
+    });
+    return true;
+  }
+
   // Executa a tarefa na lista principal ou na de testes, conforme o texto
   async function naLista(texto, chatId, msg, tarefa) {
     const teste = citaTeste(texto);
@@ -1039,16 +1289,12 @@ async function iniciarBot() {
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    // 'append' traz o que chegou com o bot desconectado
+    if (type !== 'notify' && type !== 'append') return;
 
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
-
-        if (mensagensBot.has(msg.key.id)) {
-          mensagensBot.delete(msg.key.id);
-          continue;
-        }
 
         const chatId = msg.key.remoteJid;
 
@@ -1057,6 +1303,11 @@ async function iniciarBot() {
         }
 
         if (!ID_GRUPO_BOLAO || chatId !== ID_GRUPO_BOLAO) continue;
+
+        // ignora mensagens muito antigas e as já tratadas (inclusive as do próprio bot)
+        const enviadaEm = Number(msg.messageTimestamp) * 1000;
+        if (type === 'append' && !(Date.now() - enviadaEm < 48 * 3600_000)) continue;
+        if (!registrarMensagem(msg.key.id)) continue;
 
         const conteudoReal =
           msg.message.ephemeralMessage?.message ||
@@ -1081,10 +1332,11 @@ async function iniciarBot() {
           continue;
         }
 
-        if (textoMsg.trim() && pareceComandoDeBolao(textoMsg)) {
+        if (textoMsg.trim() && (pareceComandoDeBolao(textoMsg) || /^\s*desfa/i.test(textoMsg))) {
           filaProcessamento = filaProcessamento.then(async () => {
             try {
               console.log(`Interpretando solicitação: "${textoMsg}"`);
+              if (await tratarDesfazer(textoMsg, chatId, msg)) return;
               if (await tratarControleTeste(textoMsg, chatId)) return;
               await naLista(textoMsg, chatId, msg, async () => {
                 const respostaIA = await interpretarComandoNatural(textoMsg);
@@ -1092,6 +1344,11 @@ async function iniciarBot() {
               });
             } catch (erroCmd) {
               console.error('Erro ao interpretar comando natural:', erroCmd);
+              await enviarComTentativas(
+                chatId,
+                '⚠️ Não consegui processar seu pedido. Confira a lista e tente de novo.',
+                msg
+              );
             }
           });
         }
@@ -1113,6 +1370,7 @@ async function iniciarBot() {
               console.log(`🎤 Áudio: "${respostaIA.transcricao}" -> [${listaAcoes}]`);
 
               const transcricao = respostaIA.transcricao || '';
+              if (await tratarDesfazer(transcricao, chatId, msg)) return;
               if (await tratarControleTeste(transcricao, chatId)) return;
               await naLista(transcricao, chatId, msg, async () => {
                 // se for teste, interpreta de novo olhando os números da lista de testes
@@ -1157,7 +1415,7 @@ async function iniciarBot() {
             await contextoTeste.run(teste, async () => {
             try {
               if (citaTeste(legenda) && !teste) {
-                await enviarResposta(chatId, '⚠️ A lista de testes não está aberta.', msg);
+                resumo.avisos.push('⚠️ A lista de testes não está aberta.');
                 return;
               }
               console.log(
@@ -1165,9 +1423,15 @@ async function iniciarBot() {
               );
               const msgParaDownload = { ...msg, message: conteudoReal };
               const buffer = await downloadMediaMessage(msgParaDownload, 'buffer', {});
+              const hash = createHash('sha256').update(buffer).digest('hex');
+              if (arquivoJaRegistrado(hash)) {
+                console.log('⚠️ Arquivo já registrado, ignorado.');
+                resumo.duplicados++;
+                return;
+              }
               const resultado = await analisarComprovanteComIA(buffer, mimeType, legenda);
 
-              if (!resultado.eh_comprovante_valido || resultado.beneficiarios.length === 0) {
+              if (!resultado.eh_comprovante_valido) {
                 console.log('Arquivo ignorado (não é comprovante válido).');
                 resumo.ignorados++;
                 return;
@@ -1179,19 +1443,52 @@ async function iniciarBot() {
                 return;
               }
 
-              adicionarCotasNoBanco(
-                resultado.beneficiarios,
+              const valor = formatarReais(resultado.valor_total || 0);
+              if (!destinatarioConfere(resultado.nome_recebedor, resultado.chave_pix_recebedor)) {
+                const destino = resultado.nome_recebedor || 'não identificado';
+                console.log(`⚠️ Destinatário não confere: ${destino}`);
+                resumo.avisos.push(
+                  `⚠️ Comprovante de R$ ${valor} *não registrado*: destinatário (${destino}) não confere com o titular.`
+                );
+                return;
+              }
+
+              const { nomes, citados, sobra } = ajustarBeneficiarios(resultado);
+              if (nomes.length === 0) {
+                resumo.avisos.push(
+                  `⚠️ Comprovante de R$ ${valor} *não registrado*: não cobre uma cota de R$ ${formatarReais(getValorCotaAtual())}.`
+                );
+                return;
+              }
+
+              if (!resumo.temHistorico) {
+                fazerBackup();
+                salvarHistorico(capturarEstado());
+                resumo.temHistorico = true;
+              }
+              const quitadas = adicionarCotasNoBanco(
+                nomes,
                 resultado.valor_total,
                 'Pix',
-                resultado.id_transacao
+                resultado.id_transacao,
+                hash
               );
 
               resumo.processados++;
               resumo.valorTotal += resultado.valor_total;
+              if (quitadas.length > 0) {
+                resumo.avisos.push(`✅ Pendência quitada: ${quitadas.join(', ')}.`);
+              }
+              if (citados.length > nomes.length) {
+                resumo.avisos.push(
+                  `⚠️ R$ ${valor} paga *${nomes.length} cota(s)*; ficaram de fora: ${citados.slice(nomes.length).join(', ')}.`
+                );
+              }
+              if (sobra > 0.009) {
+                resumo.avisos.push(`ℹ️ Sobraram R$ ${formatarReais(sobra)} no comprovante de R$ ${valor}.`);
+              }
 
-              console.log(
-                `✅ Lido: R$ ${resultado.valor_total.toFixed(2)} -> ${resultado.beneficiarios.join(', ')}`
-              );
+              console.log(`✅ Lido: R$ ${valor} -> ${nomes.join(', ')}`);
             } catch (erro) {
               console.error('Erro ao processar comprovante:', erro);
               resumo.erros++;
@@ -1215,4 +1512,8 @@ setInterval(() => {
   limparChavesAntigasBaileys(path.join(PASTA_DADOS, 'auth_info_baileys'));
 }, 6 * 60 * 60 * 1000);
 
-iniciarBot();
+fazerBackup();
+iniciarBot().catch((err) => {
+  console.error('Erro ao iniciar o bot:', err);
+  agendarReconexao(30_000);
+});
