@@ -9,6 +9,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { GoogleGenAI, Type } from '@google/genai';
 import pino from 'pino';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -41,6 +42,48 @@ db.exec(`
   );
 `);
 
+// --- COTAS PENDENTES E LISTA DE TESTES ---
+// Coluna nova, adicionada sem apagar os dados atuais
+if (!db.prepare('PRAGMA table_info(cotas)').all().some((c) => c.name === 'pendente')) {
+  db.exec('ALTER TABLE cotas ADD COLUMN pendente INTEGER NOT NULL DEFAULT 0');
+}
+
+const MARCA_PENDENTE = '🔴';
+// Dentro de contextoTeste.run(true, ...) o bot lê e grava nas tabelas de teste
+const contextoTeste = new AsyncLocalStorage();
+const emTeste = () => contextoTeste.getStore() === true;
+const tab = (nome) => (emTeste() ? `${nome}_teste` : nome);
+// Quem decide a lista é o código, não a IA
+const citaTeste = (texto) => /\btestes?\b/i.test(texto || '');
+const testeAberto = () =>
+  Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cotas_teste'").get());
+const normalizar = (nome) =>
+  nome.normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
+
+function fecharTeste() {
+  db.exec('DROP TABLE IF EXISTS cotas_teste; DROP TABLE IF EXISTS config_teste;');
+}
+
+// A lista de testes começa como cópia da principal (cotas e cabeçalho)
+function abrirTeste() {
+  fecharTeste();
+  db.exec(`
+    CREATE TABLE cotas_teste (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      nome TEXT NOT NULL,
+      valor_pago REAL NOT NULL,
+      metodo TEXT NOT NULL,
+      id_transacao TEXT,
+      criado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
+      pendente INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO cotas_teste (nome, valor_pago, metodo, id_transacao, criado_em, pendente)
+      SELECT nome, valor_pago, metodo, id_transacao, criado_em, pendente FROM cotas ORDER BY id;
+    CREATE TABLE config_teste (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
+    INSERT INTO config_teste SELECT chave, valor FROM config;
+  `);
+}
+
 // Configurações padrão persistidas no SQLite
 const CONFIG_INICIAL = {
   modalidade: 'megasena',
@@ -60,13 +103,13 @@ for (const [k, v] of Object.entries(CONFIG_INICIAL)) {
 }
 
 function getConfig(chave) {
-  const row = db.prepare('SELECT valor FROM config WHERE chave = ?').get(chave);
+  const row = db.prepare(`SELECT valor FROM ${tab('config')} WHERE chave = ?`).get(chave);
   return row ? row.valor : CONFIG_INICIAL[chave] ?? '';
 }
 
 function setConfig(chave, valor) {
   db.prepare(
-    'INSERT INTO config (chave, valor) VALUES (?, ?) ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor'
+    `INSERT INTO ${tab('config')} (chave, valor) VALUES (?, ?) ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor`
   ).run(chave, String(valor));
 }
 
@@ -250,6 +293,8 @@ let resumoLoteAtual = {
   erros: 0,
 };
 
+let resumoLoteTeste = { processados: 0, valorTotal: 0, duplicados: 0, ignorados: 0, erros: 0 };
+
 // Flash-Lite primeiro (cota diária bem maior); Flash só como reserva
 const MODELOS_ATIVOS = [
   'gemini-3.5-flash-lite',
@@ -340,6 +385,10 @@ const schemaComandoNatural = {
             type: Type.STRING,
             enum: [
               'adicionar_dinheiro',
+              'adicionar_pendente',
+              'marcar_pago',
+              'mostrar_pendentes',
+              'remover_pendentes',
               'editar',
               'remover',
               'selecionar_loteria',
@@ -426,29 +475,39 @@ const schemaComandoNatural = {
 function transacaoJaExiste(idTransacao) {
   if (!idTransacao || idTransacao.trim() === '') return false;
   const row = db
-    .prepare('SELECT id FROM cotas WHERE id_transacao = ? LIMIT 1')
+    .prepare(`SELECT id FROM ${tab('cotas')} WHERE id_transacao = ? LIMIT 1`)
     .get(idTransacao.trim());
   return Boolean(row);
 }
 
 function adicionarCotasNoBanco(nomes, valorTotal, metodo, idTransacao = null) {
   const insert = db.prepare(
-    'INSERT INTO cotas (nome, valor_pago, metodo, id_transacao) VALUES (?, ?, ?, ?)'
+    `INSERT INTO ${tab('cotas')} (nome, valor_pago, metodo, id_transacao) VALUES (?, ?, ?, ?)`
+  );
+  const quitar = db.prepare(
+    `UPDATE ${tab('cotas')} SET pendente = 0, valor_pago = ?, metodo = ?, id_transacao = ? WHERE id = ?`
   );
   const valorPorCota = valorTotal / nomes.length;
 
   for (const nome of nomes) {
-    insert.run(nome.trim(), valorPorCota, metodo, idTransacao ? idTransacao.trim() : null);
+    const transacao = idTransacao ? idTransacao.trim() : null;
+    // quem paga e já está pendente (mesmo nome) quita a pendência em vez de duplicar
+    const pendente = obterTodasCotas().find(
+      (c) => c.pendente && normalizar(c.nome) === normalizar(nome)
+    );
+    if (pendente) quitar.run(valorPorCota, metodo, transacao, pendente.id);
+    else insert.run(nome.trim(), valorPorCota, metodo, transacao);
   }
 }
 
 function obterTodasCotas() {
-  return db.prepare('SELECT id, nome, metodo FROM cotas ORDER BY id ASC').all();
+  return db.prepare(`SELECT id, nome, metodo, pendente FROM ${tab('cotas')} ORDER BY id ASC`).all();
 }
 
 function gerarTextoListaOficial() {
   const cotas = obterTodasCotas();
-  const cabecalho = construirCabecalhoDinamico() + '\n\n';
+  const aviso = emTeste() ? '🧪 *LISTA DE TESTES* (não vale)\n\n' : '';
+  const cabecalho = aviso + construirCabecalhoDinamico() + '\n\n';
 
   if (cotas.length === 0) {
     return cabecalho + '_Nenhuma cota registrada ainda._';
@@ -456,10 +515,21 @@ function gerarTextoListaOficial() {
 
   const linhas = cotas.map((cota, index) => {
     const numFormatado = String(index + 1).padStart(2, '0');
-    return `${numFormatado}  ${cota.nome}`;
+    return `${numFormatado}  ${cota.nome}${cota.pendente ? ` ${MARCA_PENDENTE}` : ''}`;
   });
 
-  return cabecalho + linhas.join('\n');
+  const legenda = cotas.some((c) => c.pendente) ? `\n\n${MARCA_PENDENTE} = ainda não pagou` : '';
+  return cabecalho + linhas.join('\n') + legenda;
+}
+
+function gerarTextoPendentes() {
+  const linhas = obterTodasCotas()
+    .map((c, i) => (c.pendente ? `${String(i + 1).padStart(2, '0')}  ${c.nome} ${MARCA_PENDENTE}` : null))
+    .filter(Boolean);
+  const titulo = emTeste() ? '🧪 *TESTE* - ' : '';
+  if (linhas.length === 0) return `${titulo}✅ Nenhuma cota pendente.`;
+  const total = formatarReais(linhas.length * getValorCotaAtual());
+  return `${titulo}*COTAS PENDENTES* (${linhas.length} - R$ ${total})\n\n${linhas.join('\n')}`;
 }
 
 // --- CHAMADAS GEMINI COM FALLBACK E CONTROLE DE COTA (429) ---
@@ -540,7 +610,7 @@ Regras:
 async function interpretarComandoNatural(textoMensagem, audio = null) {
   const cabecalhoAtual = construirCabecalhoDinamico();
   const cotasAtuais = obterTodasCotas()
-    .map((c, idx) => `${String(idx + 1).padStart(2, '0')} - ${c.nome}`)
+    .map((c, idx) => `${String(idx + 1).padStart(2, '0')} - ${c.nome}${c.pendente ? ' (pendente)' : ''}`)
     .join('\n');
 
   const prompt = `
@@ -567,12 +637,17 @@ Tipos de ação:
 - "alterar_config_bolao": quando pedir para mudar o valor da cota (ex: "cota agora é 68 reais", "muda o valor da aposta para 68"), mudar o Pix, o nome do titular, ou definir manualmente número/data/prêmio SOMENTE quando o usuário fornecer explicitamente os valores.
 - "alterar_cabecalho": apenas se o usuário enviar um texto livre/personalizado completo para substituir todo o cabeçalho.
 - "adicionar_dinheiro": colocar/adicionar alguém que pagou em dinheiro ou sem comprovante.
+- "adicionar_pendente": colocar alguém que AINDA NÃO PAGOU (ex: "adicionar cota pendente para o João", "coloca a Ana, ela paga depois"). Informe nome e quantidade.
+- "marcar_pago": avisar que uma cota pendente foi paga (ex: "o João pagou", "a cota 5 tá paga"). Informe numero_cota ou nome.
+- "mostrar_pendentes": pedir quem ainda não pagou (ex: "lista de pendentes", "quem falta pagar?").
+- "remover_pendentes": retirar TODAS as cotas pendentes (ex: "retirar cotas pendentes da lista").
 - "editar": trocar/alterar/corrigir o nome de uma cota existente.
 - "remover": apagar/excluir/tirar uma cota existente.
 - "mostrar_lista": quando pedir para ver/enviar/atualizar a lista.
 - "limpar": apenas se pedir explicitamente para zerar/limpar/apagar toda a lista de participantes para um novo bolão/concurso.
 - "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar o bolão.
 
+As palavras "na lista de testes" só indicam qual lista usar; não fazem parte do nome.
 Formate nomes de participantes em Title Case.
 `;
 
@@ -581,7 +656,7 @@ Formate nomes de participantes em Title Case.
 
 function pareceComandoDeBolao(texto) {
   const gatilhos =
-    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar|api|acumulado)\b/i;
+    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar|api|acumulado|pendente|pendentes|pago|paga|pagou|teste|testes)\b/i;
   return gatilhos.test(texto);
 }
 
@@ -654,38 +729,44 @@ async function iniciarBot() {
     timerEnvioLote = setTimeout(async () => {
       if (comprovantesPendentes > 0) return;
 
-      const { processados, valorTotal, duplicados, ignorados, erros } = resumoLoteAtual;
-      resumoLoteAtual = { processados: 0, valorTotal: 0, duplicados: 0, ignorados: 0, erros: 0 };
+      for (const teste of [false, true]) {
+        const { processados, valorTotal, duplicados, ignorados, erros } = teste ? resumoLoteTeste : resumoLoteAtual;
+        const zerado = { processados: 0, valorTotal: 0, duplicados: 0, ignorados: 0, erros: 0 };
+        if (teste) resumoLoteTeste = zerado;
+        else resumoLoteAtual = zerado;
 
-      if (processados === 0 && duplicados === 0 && erros === 0) return;
+        if (processados === 0 && duplicados === 0 && erros === 0) continue;
+        if (teste && !testeAberto()) continue;
 
-      let cabecalhoResumo = '';
-      if (processados === 1 && duplicados === 0 && erros === 0) {
-        cabecalhoResumo = `✅ Comprovante de *R$ ${valorTotal.toFixed(2)}* registrado!`;
-      } else {
-        const linhasStatus = [];
-        if (processados > 0) {
-          linhasStatus.push(
-            `✅ *${processados} comprovante(s)* registrado(s) (Total: *R$ ${valorTotal.toFixed(2)}*)`
-          );
+        let cabecalhoResumo = '';
+        if (processados === 1 && duplicados === 0 && erros === 0) {
+          cabecalhoResumo = `✅ Comprovante de *R$ ${valorTotal.toFixed(2)}* registrado!`;
+        } else {
+          const linhasStatus = [];
+          if (processados > 0) {
+            linhasStatus.push(
+              `✅ *${processados} comprovante(s)* registrado(s) (Total: *R$ ${valorTotal.toFixed(2)}*)`
+            );
+          }
+          if (duplicados > 0) {
+            linhasStatus.push(`⚠️ *${duplicados}* duplicado(s) ignorado(s)`);
+          }
+          if (ignorados > 0) {
+            linhasStatus.push(`ℹ️ *${ignorados}* arquivo(s) não reconhecido(s) como comprovante`);
+          }
+          if (erros > 0) {
+            linhasStatus.push(`❌ *${erros}* erro(s) de leitura`);
+          }
+          cabecalhoResumo = linhasStatus.join('\n');
         }
-        if (duplicados > 0) {
-          linhasStatus.push(`⚠️ *${duplicados}* duplicado(s) ignorado(s)`);
-        }
-        if (ignorados > 0) {
-          linhasStatus.push(`ℹ️ *${ignorados}* arquivo(s) não reconhecido(s) como comprovante`);
-        }
-        if (erros > 0) {
-          linhasStatus.push(`❌ *${erros}* erro(s) de leitura`);
-        }
-        cabecalhoResumo = linhasStatus.join('\n');
+
+        const lista = contextoTeste.run(teste, gerarTextoListaOficial);
+        await enviarResposta(
+          chatId,
+          `${cabecalhoResumo}\n\n${lista}`,
+          processados === 1 ? msgReferencia : null
+        );
       }
-
-      await enviarResposta(
-        chatId,
-        `${cabecalhoResumo}\n\n${gerarTextoListaOficial()}`,
-        processados === 1 ? msgReferencia : null
-      );
     }, 800);
   }
 
@@ -715,8 +796,60 @@ async function iniciarBot() {
         continue;
       }
 
+      if (cmd.acao === 'mostrar_pendentes') {
+        logsFeedback.push(gerarTextoPendentes());
+        continue;
+      }
+
+      if (cmd.acao === 'adicionar_pendente') {
+        const qtd = Math.max(1, cmd.quantidade || 1);
+        if (!cmd.nome) {
+          logsFeedback.push('⚠️ Não identifiquei o nome da pessoa para adicionar.');
+          continue;
+        }
+        const insert = db.prepare(
+          `INSERT INTO ${tab('cotas')} (nome, valor_pago, metodo, pendente) VALUES (?, 0, 'Pendente', 1)`
+        );
+        for (let i = 0; i < qtd; i++) insert.run(cmd.nome.trim());
+        logsFeedback.push(`${MARCA_PENDENTE} *${qtd} cota(s)* pendente(s) para *${cmd.nome}*.`);
+        exibirListaAoFinal = true;
+        continue;
+      }
+
+      if (cmd.acao === 'marcar_pago') {
+        const cotas = obterTodasCotas();
+        let alvos = cmd.numero_cota
+          ? [cotas[cmd.numero_cota - 1]].filter((c) => c?.pendente)
+          : cotas.filter((c) => c.pendente && cmd.nome && normalizar(c.nome) === normalizar(cmd.nome));
+        // sem quantidade informada, quita todas as pendentes daquele nome
+        if (cmd.quantidade) alvos = alvos.slice(0, cmd.quantidade);
+        if (alvos.length === 0) {
+          logsFeedback.push('⚠️ Não encontrei essa cota pendente.');
+          continue;
+        }
+        const quitar = db.prepare(
+          `UPDATE ${tab('cotas')} SET pendente = 0, valor_pago = ?, metodo = 'Confirmado' WHERE id = ?`
+        );
+        for (const c of alvos) quitar.run(getValorCotaAtual(), c.id);
+        logsFeedback.push(`✅ *${alvos.length} cota(s)* de *${alvos[0].nome}* marcada(s) como paga(s).`);
+        exibirListaAoFinal = true;
+        continue;
+      }
+
+      if (cmd.acao === 'remover_pendentes') {
+        const nomes = obterTodasCotas().filter((c) => c.pendente).map((c) => c.nome);
+        if (nomes.length === 0) {
+          logsFeedback.push('✅ Nenhuma cota pendente.');
+          continue;
+        }
+        db.exec(`DELETE FROM ${tab('cotas')} WHERE pendente = 1`);
+        logsFeedback.push(`🗑️ Pendentes removidas: ${nomes.join(', ')}.`);
+        exibirListaAoFinal = true;
+        continue;
+      }
+
       if (cmd.acao === 'limpar') {
-        db.exec("DELETE FROM cotas; DELETE FROM sqlite_sequence WHERE name='cotas';");
+        db.exec(`DELETE FROM ${tab('cotas')}; DELETE FROM sqlite_sequence WHERE name='${tab('cotas')}';`);
         logsFeedback.push('🧹 Lista zerada para um novo concurso!');
         console.log('🧹 Lista zerada.');
         continue;
@@ -791,7 +924,7 @@ async function iniciarBot() {
           continue;
         }
         const cotaAlvo = cotas[pos - 1];
-        db.prepare('DELETE FROM cotas WHERE id = ?').run(cotaAlvo.id);
+        db.prepare(`DELETE FROM ${tab('cotas')} WHERE id = ?`).run(cotaAlvo.id);
         logsFeedback.push(`🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.`);
         exibirListaAoFinal = true;
         console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
@@ -806,7 +939,7 @@ async function iniciarBot() {
           continue;
         }
         const cotaAlvo = cotas[pos - 1];
-        db.prepare('UPDATE cotas SET nome = ? WHERE id = ?').run(cmd.nome, cotaAlvo.id);
+        db.prepare(`UPDATE ${tab('cotas')} SET nome = ? WHERE id = ?`).run(cmd.nome, cotaAlvo.id);
         logsFeedback.push(`✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${cmd.nome}*.`);
         exibirListaAoFinal = true;
         console.log(`✏️ Cota ${pos} alterada para ${cmd.nome}`);
@@ -837,7 +970,35 @@ async function iniciarBot() {
         : gerarTextoListaOficial()
       : cabecalhoMsg;
 
-    await enviarResposta(chatId, corpoMsg, logsFeedback.length > 0 ? msg : null);
+    const marcaTeste = emTeste() && !exibirListaAoFinal ? '🧪 ' : '';
+    await enviarResposta(chatId, marcaTeste + corpoMsg, logsFeedback.length > 0 ? msg : null);
+  }
+
+  // Abrir e fechar a lista de testes não gasta chamada de IA
+  async function tratarControleTeste(texto, chatId) {
+    const t = (texto || '').trim().toLowerCase().replace(/[.!,]+$/, '');
+    const alvo = '\\s+(a\\s+|uma\\s+)?lista\\s+(de\\s+)?testes?$';
+    if (new RegExp('^(gerar|gera|criar|cria|abrir|abre)' + alvo).test(t)) {
+      abrirTeste();
+      await contextoTeste.run(true, () => enviarResposta(chatId, gerarTextoListaOficial()));
+      return true;
+    }
+    if (new RegExp('^(fechar|fecha|encerrar|encerra|apagar|apaga|excluir|exclui)' + alvo).test(t)) {
+      fecharTeste();
+      await enviarResposta(chatId, '🧪 Lista de testes fechada. A lista principal não mudou.');
+      return true;
+    }
+    return false;
+  }
+
+  // Executa a tarefa na lista principal ou na de testes, conforme o texto
+  async function naLista(texto, chatId, msg, tarefa) {
+    const teste = citaTeste(texto);
+    if (teste && !testeAberto()) {
+      await enviarResposta(chatId, '⚠️ A lista de testes não está aberta. Peça "gerar lista de testes".', msg);
+      return;
+    }
+    await contextoTeste.run(teste, tarefa);
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -887,8 +1048,11 @@ async function iniciarBot() {
           filaProcessamento = filaProcessamento.then(async () => {
             try {
               console.log(`Interpretando solicitação: "${textoMsg}"`);
-              const respostaIA = await interpretarComandoNatural(textoMsg);
-              await executarAcoes(respostaIA.acoes, chatId, msg, false);
+              if (await tratarControleTeste(textoMsg, chatId)) return;
+              await naLista(textoMsg, chatId, msg, async () => {
+                const respostaIA = await interpretarComandoNatural(textoMsg);
+                await executarAcoes(respostaIA.acoes, chatId, msg, false);
+              });
             } catch (erroCmd) {
               console.error('Erro ao interpretar comando natural:', erroCmd);
             }
@@ -911,7 +1075,13 @@ async function iniciarBot() {
               const listaAcoes = (respostaIA.acoes || []).map((a) => a.acao).join(', ');
               console.log(`🎤 Áudio: "${respostaIA.transcricao}" -> [${listaAcoes}]`);
 
-              await executarAcoes(respostaIA.acoes, chatId, msg, true);
+              const transcricao = respostaIA.transcricao || '';
+              if (await tratarControleTeste(transcricao, chatId)) return;
+              await naLista(transcricao, chatId, msg, async () => {
+                // se for teste, interpreta de novo olhando os números da lista de testes
+                const final = emTeste() ? await interpretarComandoNatural(transcricao) : respostaIA;
+                await executarAcoes(final.acoes, chatId, msg, true);
+              });
             } catch (erroAudio) {
               console.error('Erro ao processar áudio:', erroAudio);
               await enviarResposta(
@@ -944,7 +1114,15 @@ async function iniciarBot() {
               ? conteudoReal.imageMessage.mimetype
               : 'application/pdf';
 
+            const teste = citaTeste(legenda) && testeAberto();
+            const resumo = teste ? resumoLoteTeste : resumoLoteAtual;
+
+            await contextoTeste.run(teste, async () => {
             try {
+              if (citaTeste(legenda) && !teste) {
+                await enviarResposta(chatId, '⚠️ A lista de testes não está aberta.', msg);
+                return;
+              }
               console.log(
                 `Lendo comprovante com Gemini... (Restantes na fila: ${comprovantesPendentes})`
               );
@@ -954,13 +1132,13 @@ async function iniciarBot() {
 
               if (!resultado.eh_comprovante_valido || resultado.beneficiarios.length === 0) {
                 console.log('Arquivo ignorado (não é comprovante válido).');
-                resumoLoteAtual.ignorados++;
+                resumo.ignorados++;
                 return;
               }
 
               if (transacaoJaExiste(resultado.id_transacao)) {
                 console.log(`⚠️ Comprovante duplicado bloqueado (${resultado.id_transacao}).`);
-                resumoLoteAtual.duplicados++;
+                resumo.duplicados++;
                 return;
               }
 
@@ -971,21 +1149,22 @@ async function iniciarBot() {
                 resultado.id_transacao
               );
 
-              resumoLoteAtual.processados++;
-              resumoLoteAtual.valorTotal += resultado.valor_total;
+              resumo.processados++;
+              resumo.valorTotal += resultado.valor_total;
 
               console.log(
                 `✅ Lido: R$ ${resultado.valor_total.toFixed(2)} -> ${resultado.beneficiarios.join(', ')}`
               );
             } catch (erro) {
               console.error('Erro ao processar comprovante:', erro);
-              resumoLoteAtual.erros++;
+              resumo.erros++;
             } finally {
               comprovantesPendentes--;
               if (comprovantesPendentes === 0) {
                 agendarRespostaConsolidada(chatId, msg);
               }
             }
+            });
           });
         }
       } catch (erroGeral) {
