@@ -661,6 +661,26 @@ function pareceComandoDeBolao(texto) {
 }
 
 // --- BOT WHATSAPP ---
+// --- RECONEXÃO COM O WHATSAPP ---
+let tentativasReconexao = 0;
+
+function agendarReconexao(ms) {
+  setTimeout(() => {
+    iniciarBot().catch((err) => {
+      console.error('Erro ao reiniciar a conexão:', err);
+      agendarReconexao(30_000);
+    });
+  }, ms);
+}
+
+// Sessão desvinculada não volta: guarda a primeira e libera a pasta para um novo pareamento
+function arquivarSessao(pastaAuth) {
+  const antiga = `${pastaAuth}_antiga`;
+  if (!fs.existsSync(pastaAuth)) return;
+  if (fs.existsSync(antiga)) fs.rmSync(pastaAuth, { recursive: true, force: true });
+  else fs.renameSync(pastaAuth, antiga);
+}
+
 async function iniciarBot() {
   if (!getConfig('concurso_numero')) {
     await sincronizarConcursoCaixa();
@@ -701,10 +721,27 @@ async function iniciarBot() {
     }
 
     if (connection === 'close') {
-      codigoGerado = false;
-      const reconectar = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-      if (reconectar) iniciarBot();
+      const erro = lastDisconnect?.error;
+      const codigo = erro?.output?.statusCode;
+      console.log(`🔌 Conexão com o WhatsApp fechada (código ${codigo ?? '?'}): ${erro?.message ?? 'sem detalhe'}`);
+
+      if (codigo === DisconnectReason.loggedOut) {
+        console.log('⚠️ Aparelho desvinculado. Gerando um novo código de pareamento...');
+        try {
+          arquivarSessao(pastaAuth);
+        } catch (err) {
+          console.error('Erro ao arquivar a sessão antiga:', err);
+        }
+      }
+
+      // 515 é o reinício normal logo após o pareamento
+      const espera =
+        codigo === DisconnectReason.restartRequired
+          ? 0
+          : Math.min(60_000, 3000 * 2 ** Math.min(tentativasReconexao++, 5));
+      agendarReconexao(espera);
     } else if (connection === 'open') {
+      tentativasReconexao = 0;
       console.log(`Bot do Bolão conectado e pronto! (Dados em: ${PASTA_DADOS})`);
       limparChavesAntigasBaileys(pastaAuth);
     }
