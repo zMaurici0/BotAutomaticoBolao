@@ -12,6 +12,7 @@ import makeWASocket, {
 import { GoogleGenAI, Type } from '@google/genai';
 import pino from 'pino';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { localizarCotas, normalizar, palavrasDoNome } from './alvos.js';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -75,8 +76,6 @@ const tab = (nome) => (emTeste() ? `${nome}_teste` : nome);
 const citaTeste = (texto) => /\btestes?\b/i.test(texto || '');
 const testeAberto = () =>
   Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cotas_teste'").get());
-const normalizar = (nome) =>
-  nome.normalize('NFD').replace(/\p{Diacritic}/gu, '').trim().toLowerCase();
 
 function fecharTeste() {
   db.exec(`
@@ -501,6 +500,8 @@ const schemaComprovante = {
 
 const schemaComandoNatural = {
   type: Type.OBJECT,
+  // transcrever antes de decidir as ações
+  propertyOrdering: ['transcricao', 'acoes'],
   properties: {
     transcricao: {
       type: Type.STRING,
@@ -534,15 +535,21 @@ const schemaComandoNatural = {
           },
           quantidade: {
             type: Type.INTEGER,
-            description: 'Quantidade de cotas (usado em adicionar_dinheiro). Padrão 1.',
+            description: 'Quantidade de cotas, apenas se foi dita.',
           },
           numero_cota: {
             type: Type.INTEGER,
-            description: 'Número da posição da cota na lista (usado em editar ou remover).',
+            description:
+              'Número da cota, APENAS se o número foi dito na mensagem. NUNCA procure nem conte a posição na lista.',
+          },
+          nome_atual: {
+            type: Type.STRING,
+            description:
+              'Nome, como foi dito, da pessoa que JÁ ESTÁ na lista (usado em remover, marcar_pago e editar). Vazio se só o número foi dito.',
           },
           nome: {
             type: Type.STRING,
-            description: 'Nome da pessoa (usado em adicionar_dinheiro ou o novo nome em editar).',
+            description: 'Nome da pessoa a adicionar, ou o NOVO nome em editar.',
           },
           modalidade: {
             type: Type.STRING,
@@ -615,11 +622,6 @@ function transacaoJaExiste(idTransacao) {
 function arquivoJaRegistrado(hash) {
   return Boolean(db.prepare(`SELECT id FROM ${tab('cotas')} WHERE hash_arquivo = ? LIMIT 1`).get(hash));
 }
-
-const palavrasDoNome = (nome) =>
-  normalizar(nome || '')
-    .split(/[^a-z0-9]+/)
-    .filter((p) => p && !['de', 'da', 'do', 'das', 'dos', 'e'].includes(p));
 
 // "João" e "João da Silva": mesmo primeiro nome e o nome curto está contido no longo
 function nomesCompativeis(a, b) {
@@ -830,17 +832,18 @@ Tipos de ação:
 - "selecionar_loteria": SEMPRE que pedir o concurso atual, prêmio acumulado, data do próximo sorteio, consultar a API ou mudar a modalidade (ex: "adicione o concurso atual da mega", "veja na api", "muda pra Lotofácil", "agora é Mega da Virada"). NUNCA invente número, data ou prêmio — use selecionar_loteria para buscar os dados reais. Defina "modalidade" e "eh_especial"=true se for concurso especial.
 - "alterar_config_bolao": quando pedir para mudar o valor da cota (ex: "cota agora é 68 reais", "muda o valor da aposta para 68"), mudar o Pix, o nome do titular, ou definir manualmente número/data/prêmio SOMENTE quando o usuário fornecer explicitamente os valores.
 - "alterar_cabecalho": apenas se o usuário enviar um texto livre/personalizado completo para substituir todo o cabeçalho.
-- "adicionar_dinheiro": colocar/adicionar alguém que pagou em dinheiro ou sem comprovante.
-- "adicionar_pendente": colocar alguém que AINDA NÃO PAGOU (ex: "adicionar cota pendente para o João", "coloca a Ana, ela paga depois"). Informe nome e quantidade.
-- "marcar_pago": avisar que uma cota pendente foi paga (ex: "o João pagou", "a cota 5 tá paga"). Informe numero_cota ou nome.
+- "adicionar_dinheiro": colocar/adicionar/acrescentar alguém. É o PADRÃO para qualquer inclusão, mesmo sem falar em pagamento (ex: "acrescentar João Silva").
+- "adicionar_pendente": SOMENTE se a mensagem disser que a pessoa ainda não pagou, paga depois ou está pendente (ex: "adicionar cota pendente para o João", "coloca a Ana, ela paga depois"). Informe nome e quantidade.
+- "marcar_pago": avisar que uma cota pendente foi paga (ex: "o João pagou", "a cota 5 tá paga"). Informe nome_atual ou, se o número foi dito, numero_cota.
 - "mostrar_pendentes": pedir quem ainda não pagou (ex: "lista de pendentes", "quem falta pagar?").
 - "remover_pendentes": retirar TODAS as cotas pendentes (ex: "retirar cotas pendentes da lista").
-- "editar": trocar/alterar/corrigir o nome de uma cota existente.
-- "remover": apagar/excluir/tirar uma cota existente.
+- "editar": trocar/alterar/corrigir o nome de uma cota existente. "nome" é o novo nome; "nome_atual" é quem sai (ex: "troca o João pela Ana" = nome_atual "João", nome "Ana").
+- "remover": apagar/excluir/tirar uma cota existente (ex: "retira o João Silva da lista" = nome_atual "João Silva", sem numero_cota; "tira a cota 5" = numero_cota 5, sem nome_atual).
 - "mostrar_lista": quando pedir para ver/enviar/atualizar a lista.
 - "limpar": apenas se pedir explicitamente para zerar/limpar/apagar toda a lista de participantes para um novo bolão/concurso.
 - "ignorar": se for apenas conversa solta sem pedido para alterar ou consultar o bolão.
 
+Se a pessoa foi citada pelo nome, informe "nome_atual" e deixe "numero_cota" vazio: o sistema acha a posição sozinho.
 As palavras "na lista de testes" só indicam qual lista usar; não fazem parte do nome.
 Formate nomes de participantes em Title Case.
 `;
@@ -850,7 +853,7 @@ Formate nomes de participantes em Title Case.
 
 function pareceComandoDeBolao(texto) {
   const gatilhos =
-    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar|api|acumulado|pendente|pendentes|pago|paga|pagou|teste|testes)\b/i;
+    /\b(cota|cotas|lista|troca|trocar|muda|mudar|altera|alterar|edita|editar|corrige|corrigir|adiciona|adicionar|acrescenta|acrescentar|acrescente|coloca|colocar|bota|botar|inclui|incluir|dinheiro|especie|espécie|apaga|apagar|remove|remover|tira|tirar|retira|retirar|retire|exclui|excluir|limpa|limpar|zera|zerar|ultima|última|cabecalho|cabeçalho|texto|pix|aposta|titular|mega|virada|loto|lotofacil|lotofácil|quina|sorte|lotomania|dupla|timemania|milionaria|milionária|concurso|premio|prêmio|atualiza|atualizar|api|acumulado|pendente|pendentes|pago|paga|pagou|teste|testes)\b/i;
   return gatilhos.test(texto);
 }
 
@@ -1020,7 +1023,7 @@ async function iniciarBot() {
     }
   }
 
-  async function executarAcoes(acoes, chatId, msg, veioDeAudio = false) {
+  async function executarAcoes(acoes, chatId, msg, texto, veioDeAudio = false) {
     if (!Array.isArray(acoes) || acoes.length === 0) return;
 
     const validas = acoes.filter((a) => a && a.acao && a.acao !== 'ignorar');
@@ -1033,13 +1036,12 @@ async function iniciarBot() {
 
     // Os números pedidos se referem à lista como estava ANTES desta mensagem
     let listaOriginal = obterTodasCotas();
-    const cotaNaPosicao = (pos) => {
-      if (!pos || pos < 1) return null;
-      const atuais = obterTodasCotas();
-      const original = listaOriginal[pos - 1];
-      // posição que não existia antes: cota adicionada nesta mesma mensagem
-      if (!original) return atuais[pos - 1] ?? null;
-      return atuais.find((c) => c.id === original.id) ?? null;
+    const localizar = (cmd, nome, cotas = obterTodasCotas()) =>
+      localizarCotas({ cotas, listaOriginal, nome, numero: cmd.numero_cota, texto });
+    const posicaoDe = (cota) => {
+      const original = listaOriginal.findIndex((c) => c.id === cota.id);
+      const pos = original >= 0 ? original : obterTodasCotas().findIndex((c) => c.id === cota.id);
+      return String(pos + 1).padStart(2, '0');
     };
 
     const somenteLeitura = ['mostrar_lista', 'mostrar_pendentes'];
@@ -1062,6 +1064,14 @@ async function iniciarBot() {
         continue;
       }
 
+      // só é pendente se a mensagem falar disso; inclusão simples é cota paga
+      if (
+        cmd.acao === 'adicionar_pendente' &&
+        !/pend|pag|dev|fiad|depois|falta|acert|amanha/.test(normalizar(texto))
+      ) {
+        cmd.acao = 'adicionar_dinheiro';
+      }
+
       if (cmd.acao === 'adicionar_pendente') {
         const qtd = Math.max(1, cmd.quantidade || 1);
         if (!cmd.nome) {
@@ -1078,18 +1088,14 @@ async function iniciarBot() {
       }
 
       if (cmd.acao === 'marcar_pago') {
-        const cotas = obterTodasCotas();
-        let alvos = cmd.numero_cota
-          ? [cotaNaPosicao(cmd.numero_cota)].filter((c) => c?.pendente)
-          : cmd.nome
-            ? pendentesDoNome(cotas, cmd.nome)
-            : [];
-        // sem quantidade informada, quita todas as pendentes daquele nome
-        if (cmd.quantidade) alvos = alvos.slice(0, cmd.quantidade);
-        if (alvos.length === 0) {
-          logsFeedback.push('⚠️ Não encontrei essa cota pendente.');
+        const pendentes = obterTodasCotas().filter((c) => c.pendente);
+        const achado = localizar(cmd, cmd.nome_atual || cmd.nome, pendentes);
+        if (achado.erro) {
+          logsFeedback.push(`${achado.erro} (busquei só nas pendentes)`);
           continue;
         }
+        // sem quantidade informada, quita todas as pendentes daquele nome
+        const alvos = cmd.quantidade > 0 ? achado.cotas.slice(0, cmd.quantidade) : achado.cotas;
         const quitar = db.prepare(
           `UPDATE ${tab('cotas')} SET pendente = 0, valor_pago = ?, metodo = 'Confirmado' WHERE id = ?`
         );
@@ -1181,30 +1187,50 @@ async function iniciarBot() {
       }
 
       if (cmd.acao === 'remover') {
-        const pos = cmd.numero_cota;
-        const cotaAlvo = cotaNaPosicao(pos);
-        if (!cotaAlvo) {
-          logsFeedback.push(`⚠️ Não encontrei a cota *${pos ?? '?'}* para remover.`);
+        const achado = localizar(cmd, cmd.nome_atual || cmd.nome);
+        if (achado.erro) {
+          logsFeedback.push(achado.erro);
           continue;
         }
-        db.prepare(`DELETE FROM ${tab('cotas')} WHERE id = ?`).run(cotaAlvo.id);
-        logsFeedback.push(`🗑️ Cota *${String(pos).padStart(2, '0')}* (${cotaAlvo.nome}) removida.`);
+        // quem tem várias cotas perde só a quantidade pedida (padrão 1), da última para a primeira
+        const alvos = achado.cotas.slice(-Math.max(1, cmd.quantidade || 1));
+        for (const alvo of alvos) {
+          const pos = posicaoDe(alvo);
+          db.prepare(`DELETE FROM ${tab('cotas')} WHERE id = ?`).run(alvo.id);
+          logsFeedback.push(`🗑️ Cota *${pos}* (${alvo.nome}) removida.`);
+          console.log(`🗑️ Cota ${pos} (${alvo.nome}) removida`);
+        }
+        const restantes = achado.cotas.length - alvos.length;
+        if (restantes > 0) {
+          logsFeedback.push(`ℹ️ *${alvos[0].nome}* ainda tem ${restantes} cota(s) na lista.`);
+        }
         exibirListaAoFinal = true;
-        console.log(`🗑️ Cota ${pos} (${cotaAlvo.nome}) removida`);
         continue;
       }
 
       if (cmd.acao === 'editar') {
-        const pos = cmd.numero_cota;
-        const cotaAlvo = cotaNaPosicao(pos);
-        if (!cotaAlvo || !cmd.nome) {
-          logsFeedback.push(`⚠️ Não encontrei a cota *${pos ?? '?'}* para alterar.`);
+        if (!cmd.nome) {
+          logsFeedback.push('⚠️ Não identifiquei o novo nome. Nada foi alterado.');
           continue;
         }
-        db.prepare(`UPDATE ${tab('cotas')} SET nome = ? WHERE id = ?`).run(cmd.nome, cotaAlvo.id);
-        logsFeedback.push(`✏️ Cota *${String(pos).padStart(2, '0')}* atualizada para *${cmd.nome}*.`);
+        const achado = localizar(cmd, cmd.nome_atual);
+        if (achado.erro) {
+          logsFeedback.push(achado.erro);
+          continue;
+        }
+        if (achado.cotas.length > 1) {
+          const numeros = achado.cotas.map(posicaoDe).join(', ');
+          logsFeedback.push(
+            `⚠️ *${achado.cotas[0].nome}* tem mais de uma cota (${numeros}). Diga o número. Nada foi alterado.`
+          );
+          continue;
+        }
+        const [alvo] = achado.cotas;
+        const pos = posicaoDe(alvo);
+        db.prepare(`UPDATE ${tab('cotas')} SET nome = ? WHERE id = ?`).run(cmd.nome, alvo.id);
+        logsFeedback.push(`✏️ Cota *${pos}*: *${alvo.nome}* trocado por *${cmd.nome}*.`);
         exibirListaAoFinal = true;
-        console.log(`✏️ Cota ${pos} alterada para ${cmd.nome}`);
+        console.log(`✏️ Cota ${pos}: ${alvo.nome} -> ${cmd.nome}`);
         continue;
       }
 
@@ -1217,6 +1243,10 @@ async function iniciarBot() {
         const nomes = Array(qtd).fill(cmd.nome);
         adicionarCotasNoBanco(nomes, qtd * getValorCotaAtual(), 'Dinheiro');
         logsFeedback.push(`💵 Adicionada(s) *${qtd} cota(s)* em dinheiro para *${cmd.nome}*.`);
+        const total = obterTodasCotas().filter((c) => normalizar(c.nome) === normalizar(cmd.nome)).length;
+        if (total > qtd) {
+          logsFeedback.push(`ℹ️ *${cmd.nome}* já estava na lista e agora tem ${total} cotas.`);
+        }
         exibirListaAoFinal = true;
         console.log(`💵 Adicionado em dinheiro: ${qtd}x ${cmd.nome}`);
         continue;
@@ -1340,7 +1370,7 @@ async function iniciarBot() {
               if (await tratarControleTeste(textoMsg, chatId)) return;
               await naLista(textoMsg, chatId, msg, async () => {
                 const respostaIA = await interpretarComandoNatural(textoMsg);
-                await executarAcoes(respostaIA.acoes, chatId, msg, false);
+                await executarAcoes(respostaIA.acoes, chatId, msg, textoMsg, false);
               });
             } catch (erroCmd) {
               console.error('Erro ao interpretar comando natural:', erroCmd);
@@ -1375,7 +1405,7 @@ async function iniciarBot() {
               await naLista(transcricao, chatId, msg, async () => {
                 // se for teste, interpreta de novo olhando os números da lista de testes
                 const final = emTeste() ? await interpretarComandoNatural(transcricao) : respostaIA;
-                await executarAcoes(final.acoes, chatId, msg, true);
+                await executarAcoes(final.acoes, chatId, msg, transcricao, true);
               });
             } catch (erroAudio) {
               console.error('Erro ao processar áudio:', erroAudio);
